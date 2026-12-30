@@ -1,0 +1,83 @@
+
+# Dependencies
+node_modules/
+**/node_modules/
+
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+!.env.*.example
+
+# Build output
+dist/
+build/
+out/
+.next/
+.nuxt/
+.output/
+coverage/
+
+# Logs
+logs/
+*.log
+npm-debug.log*
+yarn-debug.log*
+pnpm-debug.log*
+
+# Testing
+.nyc_output/
+playwright-report/
+test-results/
+
+# Cache
+.cache/
+.parcel-cache/
+.vite/
+.eslintcache
+*.tsbuildinfo
+
+# IDE and editors
+.vscode/
+.idea/
+*.suo
+*.user
+*.swp
+*.swo
+
+# Operating system
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Temporary files
+tmp/
+temp/
+*.tmp
+*.bak
+*.old
+
+# Local database files and backups
+*.sqlite
+*.sqlite3
+*.db
+*.dump
+*.backup
+backups/
+
+# Certificates and private keys
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Package manager and tool files
+.npm/
+.eslintcache
+
+# Generated documentation
+docs/api-generated/
+
+# Miscellaneous
+*.orig
+*.rej
