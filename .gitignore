@@ -81,3 +81,5 @@ docs/api-generated/
 # Miscellaneous
 *.orig
 *.rej
+# Patch files (local delivery only, never commit)
+*.patch
