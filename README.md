@@ -110,7 +110,6 @@ Backend — copy `Backend/.env.example` to `Backend/.env`:
 | `LOGIN_MAX_ATTEMPTS` / `LOGIN_LOCK_MINUTES` | Account lockout policy |
 | `LOGIN_RATE_LIMIT_MAX` | Login requests per 15 minutes per IP |
 | `TRUST_PROXY` | Number of trusted proxies (set behind a load balancer) |
-| `ADMIN_1_NAME` … `ADMIN_2_PASSWORD` | Only for initial provisioning |
 
 Frontend — copy `frontend/.env.example` to `frontend/.env`:
 
@@ -125,17 +124,21 @@ Never commit real `.env` files; they are git-ignored.
 There is **no public registration**. QSM Trading starts with exactly two
 `SUPER_ADMIN` accounts, created by a private script:
 
-1. Set `ADMIN_1_NAME`, `ADMIN_1_PASSWORD`, `ADMIN_2_NAME`, `ADMIN_2_PASSWORD`
-   in `Backend/.env`. Passwords need 12+ characters with uppercase, lowercase,
-   a number, and a symbol.
-2. Run:
+1. Run the provisioning script in an interactive terminal:
 
    ```bash
    cd Backend
    npm run create-admins
    ```
 
-3. **Remove the four `ADMIN_*` values from `Backend/.env`.**
+2. Type each administrator's name and password when prompted. Password
+   typing is hidden, each password is confirmed, and the policy is
+   12+ characters with uppercase, lowercase, a number, and a symbol.
+
+Administrator passwords are **never written to `.env`** or any other file:
+they are prompted for, bcrypt-hashed into MongoDB, and exist nowhere else.
+For a client deployment, the client runs this script on their own server
+and types their own passwords — they never share them with the developer.
 
 The script is safe to rerun: existing accounts are never overwritten, and it
 refuses to create further administrators once setup is complete. Admins sign
