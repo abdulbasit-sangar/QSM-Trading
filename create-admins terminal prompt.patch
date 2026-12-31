@@ -1,0 +1,271 @@
+diff --git a/Backend/.env.example b/Backend/.env.example
+index f3c7ab3..f331732 100644
+--- a/Backend/.env.example
++++ b/Backend/.env.example
+@@ -28,9 +28,6 @@ LOGIN_LOCK_MINUTES=15
+ LOGIN_RATE_LIMIT_MAX=20
+ TRUST_PROXY=0
+ 
+-# Initial administrator provisioning (used only by: npm run create-admins)
+-# Remove these four values from .env after the two admins are created.
+-ADMIN_1_NAME=
+-ADMIN_1_PASSWORD=
+-ADMIN_2_NAME=
+-ADMIN_2_PASSWORD=
++# Initial administrators are created interactively (npm run create-admins).
++# Their passwords are prompted for in the terminal and must never be
++# written into this file.
+diff --git a/Backend/scripts/create-admins.ts b/Backend/scripts/create-admins.ts
+index 8e7efa5..b848ac3 100644
+--- a/Backend/scripts/create-admins.ts
++++ b/Backend/scripts/create-admins.ts
+@@ -32,12 +32,12 @@ export async function provisionInitialAdmins(
+   const parsed = inputs.map((input, index) => {
+     const adminName = adminNameSchema.safeParse(input.adminName);
+     if (!adminName.success) {
+-      throw new Error(`ADMIN_${index + 1}_NAME is invalid: ${adminName.error.issues[0]?.message}`);
++      throw new Error(`Admin ${index + 1} name is invalid: ${adminName.error.issues[0]?.message}`);
+     }
+     const password = passwordSchema.safeParse(input.password);
+     if (!password.success) {
+       throw new Error(
+-        `ADMIN_${index + 1}_PASSWORD does not meet the password policy: ${password.error.issues[0]?.message}`,
++        `Admin ${index + 1} password does not meet the password policy: ${password.error.issues[0]?.message}`,
+       );
+     }
+     return {
+@@ -124,31 +124,137 @@ export async function provisionInitialAdmins(
+   return { created, alreadyExisted };
+ }
+ 
++export interface PromptFunctions {
++  askVisible: (question: string) => Promise<string>;
++  askHidden: (question: string) => Promise<string>;
++  print: (message: string) => void;
++}
++
++/**
++ * Collects the two initial administrators interactively.
++ *
++ * Production rule: administrator passwords are typed in the terminal only.
++ * They are never read from .env, never written to disk, and never logged.
++ */
++export async function promptForInitialAdmins(
++  prompts: PromptFunctions,
++): Promise<[InitialAdminInput, InitialAdminInput]> {
++  const admins: InitialAdminInput[] = [];
++
++  for (const position of [1, 2] as const) {
++    let adminName = "";
++    while (!adminName) {
++      const answer = (await prompts.askVisible(`Admin ${position} name: `)).trim();
++      const parsed = adminNameSchema.safeParse(answer);
++      if (!parsed.success) {
++        prompts.print(`  ${parsed.error.issues[0]?.message ?? "Invalid admin name."} Try again.`);
++        continue;
++      }
++      if (admins.some((admin) => normalizeAdminName(admin.adminName) === normalizeAdminName(parsed.data))) {
++        prompts.print("  The two administrators must have different names. Try again.");
++        continue;
++      }
++      adminName = parsed.data;
++    }
++
++    let password = "";
++    while (!password) {
++      const first = await prompts.askHidden(`Admin ${position} password (typing is hidden): `);
++      const parsed = passwordSchema.safeParse(first);
++      if (!parsed.success) {
++        prompts.print(
++          `  ${parsed.error.issues[0]?.message ?? "Password does not meet the policy."} Try again.`,
++        );
++        continue;
++      }
++      const confirmation = await prompts.askHidden(`Confirm Admin ${position} password: `);
++      if (confirmation !== first) {
++        prompts.print("  Passwords do not match. Try again.");
++        continue;
++      }
++      password = first;
++    }
++
++    admins.push({ adminName, password });
++  }
++
++  return [admins[0] as InitialAdminInput, admins[1] as InitialAdminInput];
++}
++
++function readLineFromTerminal(question: string, hidden: boolean): Promise<string> {
++  return new Promise((resolve, reject) => {
++    const stdin = process.stdin;
++    const stdout = process.stdout;
++    let value = "";
++
++    // Raw mode first, prompt second: the terminal must never echo a
++    // password character, not even for a split second.
++    stdin.setRawMode(true);
++    stdin.resume();
++    stdin.setEncoding("utf8");
++    stdout.write(question);
++
++    const cleanup = (): void => {
++      stdin.removeListener("data", onData);
++      stdin.setRawMode(false);
++      stdin.pause();
++      stdout.write("\n");
++    };
++
++    const onData = (chunk: string): void => {
++      for (const char of chunk) {
++        if (char === "\r" || char === "\n") {
++          cleanup();
++          resolve(value);
++          return;
++        }
++        if (char === "\u0003") {
++          cleanup();
++          reject(new Error("Administrator setup cancelled."));
++          return;
++        }
++        if (char === "\u007f" || char === "\b") {
++          if (value.length > 0) {
++            value = value.slice(0, -1);
++            stdout.write("\b \b");
++          }
++          continue;
++        }
++        if (char >= " ") {
++          value += char;
++          stdout.write(hidden ? "*" : char);
++        }
++      }
++    };
++
++    stdin.on("data", onData);
++  });
++}
++
+ async function main(): Promise<void> {
+-  const inputs: [InitialAdminInput, InitialAdminInput] = [
+-    {
+-      adminName: process.env.ADMIN_1_NAME ?? "",
+-      password: process.env.ADMIN_1_PASSWORD ?? "",
+-    },
+-    {
+-      adminName: process.env.ADMIN_2_NAME ?? "",
+-      password: process.env.ADMIN_2_PASSWORD ?? "",
+-    },
+-  ];
+-
+-  if (inputs.some((input) => !input.adminName || !input.password)) {
++  if (!process.stdin.isTTY || !process.stdout.isTTY) {
+     throw new Error(
+-      "Set ADMIN_1_NAME, ADMIN_1_PASSWORD, ADMIN_2_NAME and ADMIN_2_PASSWORD in Backend/.env before running this script.",
++      "Run this script in an interactive terminal. Administrator passwords are prompted for, never read from .env or arguments.",
+     );
+   }
+ 
++  console.log("QSM Trading initial administrator setup");
++  console.log(
++    "Passwords are typed here only - they are hashed into the database and never stored in .env.\n",
++  );
++  const inputs = await promptForInitialAdmins({
++    askVisible: (question) => readLineFromTerminal(question, false),
++    askHidden: (question) => readLineFromTerminal(question, true),
++    print: (message) => console.log(message),
++  });
++
+   await connectDatabase();
+   try {
+     await Promise.all([Admin.createIndexes(), AuditLog.createIndexes()]);
+     const result = await provisionInitialAdmins(inputs);
+     logger.info(
+       { created: result.created, alreadyExisted: result.alreadyExisted },
+-      "Initial administrator provisioning complete. Remove the ADMIN_* values from Backend/.env now.",
++      "Initial administrator provisioning complete.",
+     );
+   } finally {
+     await disconnectDatabase();
+diff --git a/Backend/tests/auth.test.ts b/Backend/tests/auth.test.ts
+index c8151e9..e4c2b22 100644
+--- a/Backend/tests/auth.test.ts
++++ b/Backend/tests/auth.test.ts
+@@ -4,7 +4,7 @@ import express from "express";
+ import mongoose from "mongoose";
+ import request from "supertest";
+ import { MongoMemoryServer } from "mongodb-memory-server";
+-import { provisionInitialAdmins } from "../scripts/create-admins.js";
++import { promptForInitialAdmins, provisionInitialAdmins } from "../scripts/create-admins.js";
+ import { app } from "../src/app.js";
+ import { connectDatabase, disconnectDatabase } from "../src/database/connection.js";
+ import { createLoginRateLimiter } from "../src/middlewares/rateLimit.js";
+@@ -304,3 +304,30 @@ describe("admin authentication", () => {
+     expect(mongoose.connection.readyState).toBe(1);
+   });
+ });
++
++describe("interactive admin prompts", () => {
++  it("collects both admins, re-prompting on weak passwords, mismatches, and duplicate names", async () => {
++    const visibleAnswers = ["QSM Admin One", "QSM Admin One", "QSM Admin Two"];
++    const hiddenAnswers = [
++      "weak",
++      ADMIN_ONE.password,
++      "Mismatch!Password1",
++      ADMIN_ONE.password,
++      ADMIN_ONE.password,
++      ADMIN_TWO.password,
++      ADMIN_TWO.password,
++    ];
++    const printed: string[] = [];
++
++    const inputs = await promptForInitialAdmins({
++      askVisible: async () => visibleAnswers.shift() as string,
++      askHidden: async () => hiddenAnswers.shift() as string,
++      print: (message) => printed.push(message),
++    });
++
++    expect(inputs).toEqual([ADMIN_ONE, ADMIN_TWO]);
++    expect(printed.join("\n")).toMatch(/at least 12 characters/);
++    expect(printed.join("\n")).toMatch(/do not match/);
++    expect(printed.join("\n")).toMatch(/different names/);
++  });
++});
+diff --git a/README.md b/README.md
+index d5429d0..3454214 100644
+--- a/README.md
++++ b/README.md
+@@ -110,7 +110,6 @@ Backend — copy `Backend/.env.example` to `Backend/.env`:
+ | `LOGIN_MAX_ATTEMPTS` / `LOGIN_LOCK_MINUTES` | Account lockout policy |
+ | `LOGIN_RATE_LIMIT_MAX` | Login requests per 15 minutes per IP |
+ | `TRUST_PROXY` | Number of trusted proxies (set behind a load balancer) |
+-| `ADMIN_1_NAME` … `ADMIN_2_PASSWORD` | Only for initial provisioning |
+ 
+ Frontend — copy `frontend/.env.example` to `frontend/.env`:
+ 
+@@ -125,17 +124,21 @@ Never commit real `.env` files; they are git-ignored.
+ There is **no public registration**. QSM Trading starts with exactly two
+ `SUPER_ADMIN` accounts, created by a private script:
+ 
+-1. Set `ADMIN_1_NAME`, `ADMIN_1_PASSWORD`, `ADMIN_2_NAME`, `ADMIN_2_PASSWORD`
+-   in `Backend/.env`. Passwords need 12+ characters with uppercase, lowercase,
+-   a number, and a symbol.
+-2. Run:
++1. Run the provisioning script in an interactive terminal:
+ 
+    ```bash
+    cd Backend
+    npm run create-admins
+    ```
+ 
+-3. **Remove the four `ADMIN_*` values from `Backend/.env`.**
++2. Type each administrator's name and password when prompted. Password
++   typing is hidden, each password is confirmed, and the policy is
++   12+ characters with uppercase, lowercase, a number, and a symbol.
++
++Administrator passwords are **never written to `.env`** or any other file:
++they are prompted for, bcrypt-hashed into MongoDB, and exist nowhere else.
++For a client deployment, the client runs this script on their own server
++and types their own passwords — they never share them with the developer.
+ 
+ The script is safe to rerun: existing accounts are never overwritten, and it
+ refuses to create further administrators once setup is complete. Admins sign
