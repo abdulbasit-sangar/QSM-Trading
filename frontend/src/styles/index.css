@@ -1,0 +1,57 @@
+@import "tailwindcss";
+
+/*
+ * QSM Trading design system
+ * Light Green + Mint Green + Forest Green + White.
+ * All brand colors live here as tokens; components must use these utilities
+ * (bg-forest, bg-primary, bg-mint, bg-pale, text-ink, text-secondary,
+ * border-line, and the status colors) instead of hard-coded hex values.
+ */
+@theme {
+  --color-forest: #174b35;
+  --color-forest-deep: #0f3827;
+  --color-forest-soft: #1f5c42;
+  --color-primary: #48a878;
+  --color-primary-hover: #3b9267;
+  --color-primary-foreground: #ffffff;
+  --color-mint: #ddf3e5;
+  --color-pale: #f4f9f5;
+  --color-surface: #ffffff;
+  --color-ink: #202d25;
+  --color-secondary: #6b7c71;
+  --color-line: #e5ede7;
+  --color-success: #16a36a;
+  --color-warning: #f59e0b;
+  --color-danger: #dc4545;
+  --color-info: #3685c8;
+
+  --font-sans: "Inter Variable", Inter, ui-sans-system, system-ui, sans-serif;
+
+  --radius-card: 0.75rem;
+  --radius-control: 0.625rem;
+
+  --shadow-card: 0 1px 2px rgb(23 75 53 / 0.04), 0 4px 16px rgb(23 75 53 / 0.05);
+}
+
+@layer base {
+  * {
+    border-color: var(--color-line);
+  }
+
+  html {
+    font-family: var(--font-sans);
+  }
+
+  body {
+    margin: 0;
+    background-color: var(--color-pale);
+    color: var(--color-ink);
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
+  ::selection {
+    background-color: var(--color-mint);
+    color: var(--color-forest);
+  }
+}
