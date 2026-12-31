@@ -4,7 +4,7 @@ import express from "express";
 import mongoose from "mongoose";
 import request from "supertest";
 import { MongoMemoryServer } from "mongodb-memory-server";
-import { provisionInitialAdmins } from "../scripts/create-admins.js";
+import { promptForInitialAdmins, provisionInitialAdmins } from "../scripts/create-admins.js";
 import { app } from "../src/app.js";
 import { connectDatabase, disconnectDatabase } from "../src/database/connection.js";
 import { createLoginRateLimiter } from "../src/middlewares/rateLimit.js";
@@ -302,5 +302,32 @@ describe("admin authentication", () => {
 
   it("keeps the database connection usable", () => {
     expect(mongoose.connection.readyState).toBe(1);
+  });
+});
+
+describe("interactive admin prompts", () => {
+  it("collects both admins, re-prompting on weak passwords, mismatches, and duplicate names", async () => {
+    const visibleAnswers = ["QSM Admin One", "QSM Admin One", "QSM Admin Two"];
+    const hiddenAnswers = [
+      "weak",
+      ADMIN_ONE.password,
+      "Mismatch!Password1",
+      ADMIN_ONE.password,
+      ADMIN_ONE.password,
+      ADMIN_TWO.password,
+      ADMIN_TWO.password,
+    ];
+    const printed: string[] = [];
+
+    const inputs = await promptForInitialAdmins({
+      askVisible: async () => visibleAnswers.shift() as string,
+      askHidden: async () => hiddenAnswers.shift() as string,
+      print: (message) => printed.push(message),
+    });
+
+    expect(inputs).toEqual([ADMIN_ONE, ADMIN_TWO]);
+    expect(printed.join("\n")).toMatch(/at least 12 characters/);
+    expect(printed.join("\n")).toMatch(/do not match/);
+    expect(printed.join("\n")).toMatch(/different names/);
   });
 });
