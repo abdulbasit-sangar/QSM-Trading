@@ -1,0 +1,4346 @@
+diff --git a/Backend/.env.example b/Backend/.env.example
+new file mode 100644
+index 0000000..f3c7ab3
+--- /dev/null
++++ b/Backend/.env.example
+@@ -0,0 +1,36 @@
++# QSM Trading Backend environment
++# Copy to .env and fill in real values. Never commit .env.
++
++NODE_ENV=development
++PORT=5000
++
++# MongoDB Atlas connection string (use a dedicated database user)
++MONGODB_URI=mongodb+srv://<username>:<password>@<cluster>.mongodb.net/qsm_trading?retryWrites=true&w=majority
++
++# Comma-separated list of exact frontend origins allowed by CORS
++CORS_ORIGINS=http://localhost:5173
++
++# Long random secret used only for CSRF token signing (minimum 32 characters)
++CSRF_SECRET=replace-with-a-long-random-secret-at-least-32-chars
++
++# Session cookie settings
++# COOKIE_SECURE: leave empty to auto-enable in production, or set true/false
++COOKIE_SECURE=
++# lax works when frontend/backend are same-site. For a cross-site deployment
++# (different registrable domains) use none together with COOKIE_SECURE=true (HTTPS).
++COOKIE_SAMESITE=lax
++SESSION_TTL_HOURS=12
++
++# Security tuning
++BCRYPT_ROUNDS=12
++LOGIN_MAX_ATTEMPTS=5
++LOGIN_LOCK_MINUTES=15
++LOGIN_RATE_LIMIT_MAX=20
++TRUST_PROXY=0
++
++# Initial administrator provisioning (used only by: npm run create-admins)
++# Remove these four values from .env after the two admins are created.
++ADMIN_1_NAME=
++ADMIN_1_PASSWORD=
++ADMIN_2_NAME=
++ADMIN_2_PASSWORD=
+diff --git a/Backend/eslint.config.js b/Backend/eslint.config.js
+new file mode 100644
+index 0000000..259e6a4
+--- /dev/null
++++ b/Backend/eslint.config.js
+@@ -0,0 +1,21 @@
++import js from "@eslint/js";
++import globals from "globals";
++import tseslint from "typescript-eslint";
++import { defineConfig, globalIgnores } from "eslint/config";
++
++export default defineConfig([
++  globalIgnores(["dist", "coverage"]),
++  {
++    files: ["**/*.ts"],
++    extends: [js.configs.recommended, tseslint.configs.recommended],
++    languageOptions: {
++      globals: globals.node,
++    },
++    rules: {
++      "@typescript-eslint/no-unused-vars": [
++        "error",
++        { argsIgnorePattern: "^_", varsIgnorePattern: "^_" },
++      ],
++    },
++  },
++]);
+diff --git a/Backend/package.json b/Backend/package.json
+index 78a4dac..94923c7 100644
+--- a/Backend/package.json
++++ b/Backend/package.json
+@@ -1,13 +1,53 @@
+ {
+-  "name": "backend",
+-  "version": "1.0.0",
+-  "description": "",
+-  "main": "index.js",
++  "dependencies": {
++    "bcryptjs": "^3.0.3",
++    "compression": "^1.8.2",
++    "cookie-parser": "^1.4.7",
++    "cors": "^2.8.6",
++    "csrf-csrf": "^4.1.0",
++    "dotenv": "^18.0.10",
++    "express": "^5.3.0",
++    "express-rate-limit": "^8.7.6",
++    "helmet": "^9.0.0",
++    "mongoose": "^9.14.2",
++    "pino": "^10.4.0",
++    "pino-http": "^11.0.0",
++    "zod": "^4.6.7"
++  },
++  "description": "QSM Trading Inventory & Accounting System - backend API",
++  "devDependencies": {
++    "@eslint/js": "^10.0.1",
++    "@types/compression": "^1.8.1",
++    "@types/cookie-parser": "^1.4.10",
++    "@types/cors": "^2.8.19",
++    "@types/express": "^5.0.6",
++    "@types/node": "^26.6.12",
++    "@types/supertest": "^7.2.1",
++    "eslint": "^10.17.0",
++    "globals": "^17.15.0",
++    "mongodb-memory-server": "^12.1.0",
++    "nodemon": "^3.1.15",
++    "supertest": "^7.3.2",
++    "tsx": "^4.23.18",
++    "typescript": "~6.0.3",
++    "typescript-eslint": "^8.79.0",
++    "vitest": "^5.1.2"
++  },
++  "engines": {
++    "node": ">=20"
++  },
++  "name": "qsm-trading-backend",
++  "private": true,
+   "scripts": {
+-    "test": "echo \"Error: no test specified\" && exit 1"
++    "build": "tsc -p tsconfig.build.json",
++    "create-admins": "tsx scripts/create-admins.ts",
++    "dev": "nodemon --watch src --ext ts --exec tsx src/server.ts",
++    "lint": "eslint .",
++    "start": "node dist/server.js",
++    "test": "vitest run",
++    "test:watch": "vitest",
++    "typecheck": "tsc --noEmit -p tsconfig.json"
+   },
+-  "keywords": [],
+-  "author": "",
+-  "license": "ISC",
+-  "type": "commonjs"
++  "type": "module",
++  "version": "1.0.0"
+ }
+diff --git a/Backend/scripts/create-admins.ts b/Backend/scripts/create-admins.ts
+new file mode 100644
+index 0000000..8e7efa5
+--- /dev/null
++++ b/Backend/scripts/create-admins.ts
+@@ -0,0 +1,169 @@
++import bcrypt from "bcryptjs";
++import { pathToFileURL } from "node:url";
++import { env } from "../src/config/env.js";
++import { logger } from "../src/config/logger.js";
++import { ADMIN_ROLE } from "../src/constants/auth.js";
++import { connectDatabase, disconnectDatabase } from "../src/database/connection.js";
++import { Admin, normalizeAdminName } from "../src/models/Admin.js";
++import { AuditLog } from "../src/models/AuditLog.js";
++import { adminNameSchema, passwordSchema } from "../src/modules/auth/auth.validation.js";
++
++export interface InitialAdminInput {
++  adminName: string;
++  password: string;
++}
++
++export interface ProvisionResult {
++  created: string[];
++  alreadyExisted: string[];
++}
++
++/**
++ * Creates exactly the two initial SUPER_ADMIN accounts.
++ *
++ * Safe to rerun: existing accounts with the same admin names are left
++ * untouched (credentials are never silently overwritten), duplicates are
++ * prevented by the unique normalizedAdminName index, and provisioning is
++ * refused once two administrators already exist under different names.
++ */
++export async function provisionInitialAdmins(
++  inputs: [InitialAdminInput, InitialAdminInput],
++): Promise<ProvisionResult> {
++  const parsed = inputs.map((input, index) => {
++    const adminName = adminNameSchema.safeParse(input.adminName);
++    if (!adminName.success) {
++      throw new Error(`ADMIN_${index + 1}_NAME is invalid: ${adminName.error.issues[0]?.message}`);
++    }
++    const password = passwordSchema.safeParse(input.password);
++    if (!password.success) {
++      throw new Error(
++        `ADMIN_${index + 1}_PASSWORD does not meet the password policy: ${password.error.issues[0]?.message}`,
++      );
++    }
++    return {
++      adminName: adminName.data,
++      normalizedAdminName: normalizeAdminName(adminName.data),
++      password: password.data,
++    };
++  });
++
++  const [firstAdmin, secondAdmin] = parsed;
++  if (!firstAdmin || !secondAdmin) {
++    throw new Error("Exactly two initial administrators are required.");
++  }
++  if (firstAdmin.normalizedAdminName === secondAdmin.normalizedAdminName) {
++    throw new Error("The two initial administrators must have different admin names.");
++  }
++
++  const existingCount = await Admin.countDocuments();
++  const existing = await Admin.find({
++    normalizedAdminName: { $in: parsed.map((entry) => entry.normalizedAdminName) },
++  })
++    .select("adminName normalizedAdminName")
++    .lean();
++  const existingNames = new Set(existing.map((admin) => admin.normalizedAdminName));
++
++  if (existingCount > 2 || (existingCount === 2 && existingNames.size < 2)) {
++    throw new Error(
++      "Initial administrator setup is already complete. Refusing to create additional administrators.",
++    );
++  }
++  if (existingCount > existingNames.size) {
++    throw new Error(
++      "An administrator already exists under a different name. Refusing to continue initial setup.",
++    );
++  }
++
++  const created: string[] = [];
++  const alreadyExisted: string[] = [];
++
++  for (const entry of parsed) {
++    if (existingNames.has(entry.normalizedAdminName)) {
++      alreadyExisted.push(entry.adminName);
++      continue;
++    }
++
++    const passwordHash = await bcrypt.hash(entry.password, env.BCRYPT_ROUNDS);
++    try {
++      const admin = await Admin.create({
++        adminName: entry.adminName,
++        normalizedAdminName: entry.normalizedAdminName,
++        passwordHash,
++        role: ADMIN_ROLE,
++        isActive: true,
++        passwordChangedAt: new Date(),
++      });
++      created.push(entry.adminName);
++      await AuditLog.create({
++        admin: admin._id,
++        event: "ADMIN_PROVISIONED",
++        requestId: null,
++        ipAddress: null,
++        metadata: { source: "create-admins script" },
++      });
++    } catch (error) {
++      const isDuplicate =
++        typeof error === "object" &&
++        error !== null &&
++        "code" in error &&
++        (error as { code?: unknown }).code === 11000;
++      if (!isDuplicate) throw error;
++      alreadyExisted.push(entry.adminName);
++    }
++  }
++
++  const verifiedCount = await Admin.countDocuments({
++    normalizedAdminName: { $in: parsed.map((entry) => entry.normalizedAdminName) },
++    role: ADMIN_ROLE,
++    isActive: true,
++  });
++  if (verifiedCount !== 2) {
++    throw new Error("Initial administrator verification failed: expected exactly two active admins.");
++  }
++
++  return { created, alreadyExisted };
++}
++
++async function main(): Promise<void> {
++  const inputs: [InitialAdminInput, InitialAdminInput] = [
++    {
++      adminName: process.env.ADMIN_1_NAME ?? "",
++      password: process.env.ADMIN_1_PASSWORD ?? "",
++    },
++    {
++      adminName: process.env.ADMIN_2_NAME ?? "",
++      password: process.env.ADMIN_2_PASSWORD ?? "",
++    },
++  ];
++
++  if (inputs.some((input) => !input.adminName || !input.password)) {
++    throw new Error(
++      "Set ADMIN_1_NAME, ADMIN_1_PASSWORD, ADMIN_2_NAME and ADMIN_2_PASSWORD in Backend/.env before running this script.",
++    );
++  }
++
++  await connectDatabase();
++  try {
++    await Promise.all([Admin.createIndexes(), AuditLog.createIndexes()]);
++    const result = await provisionInitialAdmins(inputs);
++    logger.info(
++      { created: result.created, alreadyExisted: result.alreadyExisted },
++      "Initial administrator provisioning complete. Remove the ADMIN_* values from Backend/.env now.",
++    );
++  } finally {
++    await disconnectDatabase();
++  }
++}
++
++const isDirectRun =
++  process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;
++
++if (isDirectRun) {
++  main().catch((error: unknown) => {
++    logger.error(
++      { err: error instanceof Error ? error.message : "Unknown error" },
++      "Initial administrator provisioning failed",
++    );
++    process.exit(1);
++  });
++}
+diff --git a/Backend/src/app.ts b/Backend/src/app.ts
+new file mode 100644
+index 0000000..433be22
+--- /dev/null
++++ b/Backend/src/app.ts
+@@ -0,0 +1,65 @@
++import compression from "compression";
++import cookieParser from "cookie-parser";
++import cors from "cors";
++import express from "express";
++import helmet from "helmet";
++import { pinoHttp } from "pino-http";
++import { env } from "./config/env.js";
++import { logger } from "./config/logger.js";
++import { databaseState } from "./database/connection.js";
++import { errorHandler, notFoundHandler } from "./middlewares/errorHandler.js";
++import { apiRateLimiter } from "./middlewares/rateLimit.js";
++import { requestId } from "./middlewares/requestId.js";
++import { authRouter } from "./modules/auth/auth.routes.js";
++import { sendSuccess } from "./utils/response.js";
++
++export const app = express();
++
++app.disable("x-powered-by");
++if (env.TRUST_PROXY > 0) {
++  app.set("trust proxy", env.TRUST_PROXY);
++}
++
++app.use(requestId);
++app.use(
++  pinoHttp({
++    logger,
++    genReqId: (req) => (req as express.Request).requestId,
++    autoLogging: { ignore: (req) => req.url === "/api/v1/health" },
++  }),
++);
++app.use(helmet());
++app.use(compression());
++app.use(
++  cors({
++    credentials: true,
++    methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
++    allowedHeaders: ["Content-Type", "X-CSRF-Token", "X-Request-Id"],
++    origin(origin, callback) {
++      // Non-browser clients send no Origin; browser origins must be allowlisted.
++      if (!origin || env.corsOrigins.includes(origin)) {
++        callback(null, true);
++        return;
++      }
++      callback(new Error("Origin is not allowed by CORS"));
++    },
++  }),
++);
++app.use(express.json({ limit: "100kb" }));
++app.use(express.urlencoded({ extended: false, limit: "100kb" }));
++app.use(cookieParser());
++app.use("/api/v1", apiRateLimiter);
++
++app.get("/api/v1/health", (_req, res) => {
++  sendSuccess(res, 200, "QSM Trading API is running", {
++    status: "ok",
++    database: databaseState(),
++    uptimeSeconds: Math.round(process.uptime()),
++    timestamp: new Date().toISOString(),
++  });
++});
++
++app.use("/api/v1/auth", authRouter);
++
++app.use(notFoundHandler);
++app.use(errorHandler);
+diff --git a/Backend/src/config/env.ts b/Backend/src/config/env.ts
+new file mode 100644
+index 0000000..6f78319
+--- /dev/null
++++ b/Backend/src/config/env.ts
+@@ -0,0 +1,54 @@
++import "dotenv/config";
++import { z } from "zod";
++
++const booleanFromString = z
++  .enum(["true", "false", ""])
++  .optional()
++  .transform((value) => (value === undefined || value === "" ? undefined : value === "true"));
++
++const envSchema = z.object({
++  NODE_ENV: z.enum(["development", "test", "production"]).default("development"),
++  PORT: z.coerce.number().int().min(1).max(65535).default(5000),
++  MONGODB_URI: z
++    .string()
++    .min(1, "MONGODB_URI is required")
++    .refine(
++      (value) => value.startsWith("mongodb://") || value.startsWith("mongodb+srv://"),
++      "MONGODB_URI must be a valid MongoDB connection string",
++    ),
++  CORS_ORIGINS: z.string().default("http://localhost:5173"),
++  CSRF_SECRET: z.string().min(32, "CSRF_SECRET must be at least 32 characters"),
++  COOKIE_SECURE: booleanFromString,
++  COOKIE_SAMESITE: z.enum(["lax", "strict", "none"]).default("lax"),
++  SESSION_TTL_HOURS: z.coerce.number().positive().max(24 * 30).default(12),
++  BCRYPT_ROUNDS: z.coerce.number().int().min(10).max(15).default(12),
++  LOGIN_MAX_ATTEMPTS: z.coerce.number().int().min(3).max(20).default(5),
++  LOGIN_LOCK_MINUTES: z.coerce.number().int().min(1).max(24 * 60).default(15),
++  LOGIN_RATE_LIMIT_MAX: z.coerce.number().int().min(1).max(10000).default(20),
++  TRUST_PROXY: z.coerce.number().int().min(0).max(10).default(0),
++});
++
++const parsed = envSchema.safeParse(process.env);
++
++if (!parsed.success) {
++  const issues = parsed.error.issues
++    .map((issue) => `${issue.path.join(".")}: ${issue.message}`)
++    .join("; ");
++  throw new Error(`Invalid environment configuration: ${issues}`);
++}
++
++const raw = parsed.data;
++
++if (raw.COOKIE_SAMESITE === "none" && raw.COOKIE_SECURE === false) {
++  throw new Error("COOKIE_SAMESITE=none requires COOKIE_SECURE=true (HTTPS).");
++}
++
++export const env = {
++  ...raw,
++  isProduction: raw.NODE_ENV === "production",
++  isTest: raw.NODE_ENV === "test",
++  corsOrigins: raw.CORS_ORIGINS.split(",")
++    .map((origin) => origin.trim())
++    .filter(Boolean),
++  cookieSecure: raw.COOKIE_SECURE ?? raw.NODE_ENV === "production",
++};
+diff --git a/Backend/src/config/logger.ts b/Backend/src/config/logger.ts
+new file mode 100644
+index 0000000..4567247
+--- /dev/null
++++ b/Backend/src/config/logger.ts
+@@ -0,0 +1,20 @@
++import pino from "pino";
++import { env } from "./env.js";
++
++export const logger = pino({
++  level: env.isTest ? "silent" : env.isProduction ? "info" : "debug",
++  redact: {
++    paths: [
++      "req.headers.cookie",
++      "req.headers.authorization",
++      "req.headers['x-csrf-token']",
++      "res.headers['set-cookie']",
++      "*.password",
++      "*.passwordHash",
++      "*.currentPassword",
++      "*.newPassword",
++      "*.token",
++    ],
++    censor: "[redacted]",
++  },
++});
+diff --git a/Backend/src/constants/auth.ts b/Backend/src/constants/auth.ts
+new file mode 100644
+index 0000000..0f4fd4c
+--- /dev/null
++++ b/Backend/src/constants/auth.ts
+@@ -0,0 +1,4 @@
++export const SESSION_COOKIE_NAME = "qsm_session";
++export const CSRF_COOKIE_NAME = "qsm_csrf";
++export const CSRF_HEADER_NAME = "x-csrf-token";
++export const ADMIN_ROLE = "SUPER_ADMIN" as const;
+diff --git a/Backend/src/database/connection.ts b/Backend/src/database/connection.ts
+new file mode 100644
+index 0000000..d222430
+--- /dev/null
++++ b/Backend/src/database/connection.ts
+@@ -0,0 +1,49 @@
++import mongoose from "mongoose";
++import { env } from "../config/env.js";
++import { logger } from "../config/logger.js";
++
++let listenersRegistered = false;
++
++function registerConnectionListeners(): void {
++  if (listenersRegistered) return;
++  listenersRegistered = true;
++
++  mongoose.connection.on("connected", () => logger.info("MongoDB connected"));
++  mongoose.connection.on("disconnected", () => logger.warn("MongoDB disconnected"));
++  mongoose.connection.on("error", (error) => {
++    logger.error({ err: error }, "MongoDB connection error");
++  });
++}
++
++export async function connectDatabase(uri: string = env.MONGODB_URI): Promise<void> {
++  registerConnectionListeners();
++  mongoose.set("strictQuery", true);
++
++  if (mongoose.connection.readyState === 1) return;
++
++  await mongoose.connect(uri, {
++    maxPoolSize: 10,
++    minPoolSize: 0,
++    serverSelectionTimeoutMS: 10_000,
++    socketTimeoutMS: 45_000,
++    connectTimeoutMS: 10_000,
++    autoIndex: !env.isProduction,
++  });
++}
++
++export async function disconnectDatabase(): Promise<void> {
++  if (mongoose.connection.readyState !== 0) {
++    await mongoose.disconnect();
++  }
++}
++
++export function databaseState(): "connected" | "connecting" | "disconnected" {
++  switch (mongoose.connection.readyState) {
++    case 1:
++      return "connected";
++    case 2:
++      return "connecting";
++    default:
++      return "disconnected";
++  }
++}
+diff --git a/Backend/src/middlewares/csrf.ts b/Backend/src/middlewares/csrf.ts
+new file mode 100644
+index 0000000..8cb905c
+--- /dev/null
++++ b/Backend/src/middlewares/csrf.ts
+@@ -0,0 +1,25 @@
++import { doubleCsrf } from "csrf-csrf";
++import type { Request } from "express";
++import { env } from "../config/env.js";
++import { CSRF_COOKIE_NAME, CSRF_HEADER_NAME, SESSION_COOKIE_NAME } from "../constants/auth.js";
++
++// Double-submit CSRF protection from the maintained csrf-csrf package.
++// The token is bound to the session cookie when one exists; before login it
++// is bound to a stable anonymous identifier for this API.
++const { generateCsrfToken, doubleCsrfProtection } = doubleCsrf({
++  getSecret: () => env.CSRF_SECRET,
++  getSessionIdentifier: (req: Request) =>
++    (req.cookies?.[SESSION_COOKIE_NAME] as string | undefined) ?? "anonymous",
++  cookieName: CSRF_COOKIE_NAME,
++  cookieOptions: {
++    httpOnly: true,
++    sameSite: env.COOKIE_SAMESITE,
++    secure: env.cookieSecure,
++    path: "/",
++  },
++  size: 32,
++  ignoredMethods: ["GET", "HEAD", "OPTIONS"],
++  getCsrfTokenFromRequest: (req: Request) => req.headers[CSRF_HEADER_NAME] as string | undefined,
++});
++
++export { generateCsrfToken, doubleCsrfProtection as csrfProtection };
+diff --git a/Backend/src/middlewares/errorHandler.ts b/Backend/src/middlewares/errorHandler.ts
+new file mode 100644
+index 0000000..712b4b0
+--- /dev/null
++++ b/Backend/src/middlewares/errorHandler.ts
+@@ -0,0 +1,121 @@
++import type { NextFunction, Request, Response } from "express";
++import { ZodError } from "zod";
++import { env } from "../config/env.js";
++import { logger } from "../config/logger.js";
++import { AppError } from "../utils/AppError.js";
++
++export function notFoundHandler(req: Request, res: Response): void {
++  res.status(404).json({
++    success: false,
++    message: "Resource not found",
++    code: "NOT_FOUND",
++    requestId: req.requestId,
++  });
++}
++
++function isDuplicateKeyError(error: unknown): boolean {
++  return (
++    typeof error === "object" &&
++    error !== null &&
++    "code" in error &&
++    (error as { code?: unknown }).code === 11000
++  );
++}
++
++function isCsrfError(error: unknown): boolean {
++  return (
++    typeof error === "object" &&
++    error !== null &&
++    "code" in error &&
++    String((error as { code?: unknown }).code).startsWith("EBADCSRF")
++  );
++}
++
++export function errorHandler(
++  error: unknown,
++  req: Request,
++  res: Response,
++  _next: NextFunction,
++): void {
++  if (error instanceof AppError) {
++    res.status(error.statusCode).json({
++      success: false,
++      message: error.message,
++      code: error.code,
++      ...(error.details === undefined ? {} : { details: error.details }),
++      requestId: req.requestId,
++    });
++    return;
++  }
++
++  if (error instanceof ZodError) {
++    res.status(400).json({
++      success: false,
++      message: "Validation failed",
++      code: "VALIDATION_ERROR",
++      details: error.issues.map((issue) => ({
++        field: issue.path.join("."),
++        message: issue.message,
++      })),
++      requestId: req.requestId,
++    });
++    return;
++  }
++
++  if (isCsrfError(error)) {
++    res.status(403).json({
++      success: false,
++      message: "Invalid or missing CSRF token",
++      code: "CSRF_VALIDATION_FAILED",
++      requestId: req.requestId,
++    });
++    return;
++  }
++
++  if (isDuplicateKeyError(error)) {
++    res.status(409).json({
++      success: false,
++      message: "A record with the same unique value already exists",
++      code: "DUPLICATE_RECORD",
++      requestId: req.requestId,
++    });
++    return;
++  }
++
++  const statusCode =
++    typeof error === "object" && error !== null && "status" in error
++      ? Number((error as { status?: unknown }).status)
++      : 500;
++
++  if (statusCode === 400) {
++    res.status(400).json({
++      success: false,
++      message: "Malformed request",
++      code: "BAD_REQUEST",
++      requestId: req.requestId,
++    });
++    return;
++  }
++
++  if (statusCode === 413) {
++    res.status(413).json({
++      success: false,
++      message: "Request body is too large",
++      code: "PAYLOAD_TOO_LARGE",
++      requestId: req.requestId,
++    });
++    return;
++  }
++
++  logger.error({ err: error, requestId: req.requestId }, "Unhandled error");
++
++  res.status(500).json({
++    success: false,
++    message: "Internal server error",
++    code: "INTERNAL_ERROR",
++    requestId: req.requestId,
++    ...(env.isProduction || !(error instanceof Error)
++      ? {}
++      : { details: error.message }),
++  });
++}
+diff --git a/Backend/src/middlewares/rateLimit.ts b/Backend/src/middlewares/rateLimit.ts
+new file mode 100644
+index 0000000..f95141a
+--- /dev/null
++++ b/Backend/src/middlewares/rateLimit.ts
+@@ -0,0 +1,30 @@
++import { rateLimit } from "express-rate-limit";
++import { env } from "../config/env.js";
++
++export function createLoginRateLimiter(max: number = env.LOGIN_RATE_LIMIT_MAX) {
++  return rateLimit({
++    windowMs: 15 * 60_000,
++    limit: max,
++    standardHeaders: "draft-8",
++    legacyHeaders: false,
++    message: {
++      success: false,
++      message: "Too many login attempts. Please try again later.",
++      code: "RATE_LIMITED",
++    },
++  });
++}
++
++export const loginRateLimiter = createLoginRateLimiter();
++
++export const apiRateLimiter = rateLimit({
++  windowMs: 15 * 60_000,
++  limit: env.isTest ? 10000 : 600,
++  standardHeaders: "draft-8",
++  legacyHeaders: false,
++  message: {
++    success: false,
++    message: "Too many requests. Please try again later.",
++    code: "RATE_LIMITED",
++  },
++});
+diff --git a/Backend/src/middlewares/requestId.ts b/Backend/src/middlewares/requestId.ts
+new file mode 100644
+index 0000000..13a0f78
+--- /dev/null
++++ b/Backend/src/middlewares/requestId.ts
+@@ -0,0 +1,10 @@
++import { randomUUID } from "node:crypto";
++import type { NextFunction, Request, Response } from "express";
++
++export function requestId(req: Request, res: Response, next: NextFunction): void {
++  const incoming = req.header("x-request-id");
++  req.requestId =
++    incoming && /^[A-Za-z0-9._-]{1,128}$/.test(incoming) ? incoming : randomUUID();
++  res.setHeader("x-request-id", req.requestId);
++  next();
++}
+diff --git a/Backend/src/middlewares/requireAuth.ts b/Backend/src/middlewares/requireAuth.ts
+new file mode 100644
+index 0000000..b88b04c
+--- /dev/null
++++ b/Backend/src/middlewares/requireAuth.ts
+@@ -0,0 +1,30 @@
++import type { NextFunction, Request, Response } from "express";
++import { SESSION_COOKIE_NAME } from "../constants/auth.js";
++import { getAdminBySessionToken } from "../modules/auth/auth.service.js";
++import { AppError } from "../utils/AppError.js";
++
++export async function requireAuth(
++  req: Request,
++  _res: Response,
++  next: NextFunction,
++): Promise<void> {
++  try {
++    const token = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
++    const result = token ? await getAdminBySessionToken(token) : null;
++
++    if (!result) {
++      next(new AppError(401, "UNAUTHENTICATED", "Authentication required"));
++      return;
++    }
++
++    req.admin = {
++      id: result.admin.id,
++      adminName: result.admin.adminName,
++      role: result.admin.role,
++    };
++    req.sessionId = result.sessionId;
++    next();
++  } catch (error) {
++    next(error);
++  }
++}
+diff --git a/Backend/src/middlewares/validate.ts b/Backend/src/middlewares/validate.ts
+new file mode 100644
+index 0000000..b92d4e7
+--- /dev/null
++++ b/Backend/src/middlewares/validate.ts
+@@ -0,0 +1,14 @@
++import type { NextFunction, Request, Response } from "express";
++import type { ZodType } from "zod";
++
++export function validateBody<T>(schema: ZodType<T>) {
++  return (req: Request, _res: Response, next: NextFunction): void => {
++    const result = schema.safeParse(req.body);
++    if (!result.success) {
++      next(result.error);
++      return;
++    }
++    req.body = result.data;
++    next();
++  };
++}
+diff --git a/Backend/src/models/Admin.ts b/Backend/src/models/Admin.ts
+new file mode 100644
+index 0000000..067dd88
+--- /dev/null
++++ b/Backend/src/models/Admin.ts
+@@ -0,0 +1,36 @@
++import { Schema, Types, model, type InferSchemaType, type Model } from "mongoose";
++import { ADMIN_ROLE } from "../constants/auth.js";
++
++const adminSchema = new Schema(
++  {
++    adminName: { type: String, required: true, trim: true, minlength: 3, maxlength: 40 },
++    normalizedAdminName: {
++      type: String,
++      required: true,
++      unique: true,
++      index: true,
++      trim: true,
++      lowercase: true,
++      maxlength: 40,
++    },
++    passwordHash: { type: String, required: true, select: false },
++    role: { type: String, required: true, enum: [ADMIN_ROLE], default: ADMIN_ROLE },
++    isActive: { type: Boolean, required: true, default: true },
++    failedLoginAttempts: { type: Number, required: true, default: 0, min: 0 },
++    lockedUntil: { type: Date, default: null },
++    lastLoginAt: { type: Date, default: null },
++    lastLoginIp: { type: String, default: null, maxlength: 64 },
++    passwordChangedAt: { type: Date, default: null },
++  },
++  { timestamps: true, strict: true },
++);
++
++export type AdminDocument = InferSchemaType<typeof adminSchema> & { _id: Types.ObjectId };
++export const Admin: Model<AdminDocument> =
++  (globalThis as { __qsmAdminModel?: Model<AdminDocument> }).__qsmAdminModel ??
++  model<AdminDocument>("Admin", adminSchema);
++(globalThis as { __qsmAdminModel?: Model<AdminDocument> }).__qsmAdminModel = Admin;
++
++export function normalizeAdminName(adminName: string): string {
++  return adminName.trim().replace(/\s+/g, " ").toLowerCase();
++}
+diff --git a/Backend/src/models/AuditLog.ts b/Backend/src/models/AuditLog.ts
+new file mode 100644
+index 0000000..9997945
+--- /dev/null
++++ b/Backend/src/models/AuditLog.ts
+@@ -0,0 +1,31 @@
++import { Schema, model, type InferSchemaType, type Model } from "mongoose";
++
++export const AUDIT_EVENTS = [
++  "LOGIN_SUCCESS",
++  "LOGIN_FAILED",
++  "LOGOUT",
++  "PASSWORD_CHANGED",
++  "ACCOUNT_LOCKED",
++  "ADMIN_PROVISIONED",
++] as const;
++
++export type AuditEvent = (typeof AUDIT_EVENTS)[number];
++
++const auditLogSchema = new Schema(
++  {
++    admin: { type: Schema.Types.ObjectId, ref: "Admin", default: null, index: true },
++    event: { type: String, required: true, enum: AUDIT_EVENTS, index: true },
++    requestId: { type: String, default: null, maxlength: 128 },
++    ipAddress: { type: String, default: null, maxlength: 64 },
++    metadata: { type: Schema.Types.Mixed, default: {} },
++  },
++  { timestamps: true, strict: true },
++);
++
++auditLogSchema.index({ createdAt: -1 });
++
++export type AuditLogDocument = InferSchemaType<typeof auditLogSchema>;
++export const AuditLog: Model<AuditLogDocument> =
++  (globalThis as { __qsmAuditLogModel?: Model<AuditLogDocument> }).__qsmAuditLogModel ??
++  model<AuditLogDocument>("AuditLog", auditLogSchema);
++(globalThis as { __qsmAuditLogModel?: Model<AuditLogDocument> }).__qsmAuditLogModel = AuditLog;
+diff --git a/Backend/src/models/Session.ts b/Backend/src/models/Session.ts
+new file mode 100644
+index 0000000..e5fcfd2
+--- /dev/null
++++ b/Backend/src/models/Session.ts
+@@ -0,0 +1,20 @@
++import { Schema, model, type InferSchemaType, type Model } from "mongoose";
++
++const sessionSchema = new Schema(
++  {
++    admin: { type: Schema.Types.ObjectId, ref: "Admin", required: true, index: true },
++    tokenHash: { type: String, required: true, unique: true, index: true, select: false },
++    expiresAt: { type: Date, required: true, index: { expireAfterSeconds: 0 } },
++    revokedAt: { type: Date, default: null },
++    ipAddress: { type: String, default: null, maxlength: 64 },
++    userAgent: { type: String, default: null, maxlength: 512 },
++    lastSeenAt: { type: Date, default: Date.now },
++  },
++  { timestamps: true, strict: true },
++);
++
++export type SessionDocument = InferSchemaType<typeof sessionSchema>;
++export const Session: Model<SessionDocument> =
++  (globalThis as { __qsmSessionModel?: Model<SessionDocument> }).__qsmSessionModel ??
++  model<SessionDocument>("Session", sessionSchema);
++(globalThis as { __qsmSessionModel?: Model<SessionDocument> }).__qsmSessionModel = Session;
+diff --git a/Backend/src/modules/auth/auth.controller.ts b/Backend/src/modules/auth/auth.controller.ts
+new file mode 100644
+index 0000000..4b51e97
+--- /dev/null
++++ b/Backend/src/modules/auth/auth.controller.ts
+@@ -0,0 +1,90 @@
++import type { NextFunction, Request, Response } from "express";
++import { env } from "../../config/env.js";
++import { SESSION_COOKIE_NAME } from "../../constants/auth.js";
++import { generateCsrfToken } from "../../middlewares/csrf.js";
++import { AppError } from "../../utils/AppError.js";
++import { sendSuccess } from "../../utils/response.js";
++import {
++  changeAdminPassword,
++  getAdminBySessionToken,
++  loginAdmin,
++  logoutAdmin,
++} from "./auth.service.js";
++import type { RequestContext } from "./auth.types.js";
++import type { ChangePasswordInput, LoginInput } from "./auth.validation.js";
++
++function contextFrom(req: Request): RequestContext {
++  return {
++    requestId: req.requestId,
++    ipAddress: req.ip ?? null,
++    userAgent: req.header("user-agent")?.slice(0, 512) ?? null,
++  };
++}
++
++function sessionCookieOptions(expires?: Date) {
++  return {
++    httpOnly: true,
++    secure: env.cookieSecure,
++    sameSite: env.COOKIE_SAMESITE,
++    path: "/",
++    ...(expires ? { expires } : {}),
++  } as const;
++}
++
++export function getCsrfToken(req: Request, res: Response): void {
++  const csrfToken = generateCsrfToken(req, res);
++  sendSuccess(res, 200, "CSRF token issued", { csrfToken });
++}
++
++export async function login(req: Request, res: Response, next: NextFunction): Promise<void> {
++  try {
++    const result = await loginAdmin(req.body as LoginInput, contextFrom(req));
++    res.cookie(SESSION_COOKIE_NAME, result.sessionToken, sessionCookieOptions(result.expiresAt));
++    sendSuccess(res, 200, "Login successful", { admin: result.admin });
++  } catch (error) {
++    next(error);
++  }
++}
++
++export async function me(req: Request, res: Response, next: NextFunction): Promise<void> {
++  try {
++    const token = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
++    const result = token ? await getAdminBySessionToken(token) : null;
++    if (!result) {
++      throw new AppError(401, "UNAUTHENTICATED", "Authentication required");
++    }
++    sendSuccess(res, 200, "Authenticated admin retrieved", { admin: result.admin });
++  } catch (error) {
++    next(error);
++  }
++}
++
++export async function logout(req: Request, res: Response, next: NextFunction): Promise<void> {
++  try {
++    if (!req.admin || !req.sessionId) {
++      throw new AppError(401, "UNAUTHENTICATED", "Authentication required");
++    }
++    await logoutAdmin(req.sessionId, req.admin.id, contextFrom(req));
++    res.clearCookie(SESSION_COOKIE_NAME, sessionCookieOptions());
++    sendSuccess(res, 200, "Logout successful");
++  } catch (error) {
++    next(error);
++  }
++}
++
++export async function changePassword(
++  req: Request,
++  res: Response,
++  next: NextFunction,
++): Promise<void> {
++  try {
++    if (!req.admin) {
++      throw new AppError(401, "UNAUTHENTICATED", "Authentication required");
++    }
++    await changeAdminPassword(req.admin.id, req.body as ChangePasswordInput, contextFrom(req));
++    res.clearCookie(SESSION_COOKIE_NAME, sessionCookieOptions());
++    sendSuccess(res, 200, "Password changed. Please sign in again.");
++  } catch (error) {
++    next(error);
++  }
++}
+diff --git a/Backend/src/modules/auth/auth.routes.ts b/Backend/src/modules/auth/auth.routes.ts
+new file mode 100644
+index 0000000..cdb6946
+--- /dev/null
++++ b/Backend/src/modules/auth/auth.routes.ts
+@@ -0,0 +1,21 @@
++import { Router } from "express";
++import { csrfProtection } from "../../middlewares/csrf.js";
++import { loginRateLimiter } from "../../middlewares/rateLimit.js";
++import { requireAuth } from "../../middlewares/requireAuth.js";
++import { validateBody } from "../../middlewares/validate.js";
++import { changePassword, getCsrfToken, login, logout, me } from "./auth.controller.js";
++import { changePasswordSchema, loginSchema } from "./auth.validation.js";
++
++export const authRouter = Router();
++
++authRouter.get("/csrf", getCsrfToken);
++authRouter.post("/login", loginRateLimiter, csrfProtection, validateBody(loginSchema), login);
++authRouter.get("/me", me);
++authRouter.post("/logout", requireAuth, csrfProtection, logout);
++authRouter.post(
++  "/change-password",
++  requireAuth,
++  csrfProtection,
++  validateBody(changePasswordSchema),
++  changePassword,
++);
+diff --git a/Backend/src/modules/auth/auth.service.ts b/Backend/src/modules/auth/auth.service.ts
+new file mode 100644
+index 0000000..b64a157
+--- /dev/null
++++ b/Backend/src/modules/auth/auth.service.ts
+@@ -0,0 +1,218 @@
++import bcrypt from "bcryptjs";
++import { env } from "../../config/env.js";
++import { logger } from "../../config/logger.js";
++import { ADMIN_ROLE } from "../../constants/auth.js";
++import { Admin, normalizeAdminName } from "../../models/Admin.js";
++import { AuditLog, type AuditEvent } from "../../models/AuditLog.js";
++import { Session } from "../../models/Session.js";
++import { AppError } from "../../utils/AppError.js";
++import { createSessionToken, hashSessionToken } from "../../utils/sessionToken.js";
++import type { PublicAdmin, RequestContext } from "./auth.types.js";
++import type { ChangePasswordInput, LoginInput } from "./auth.validation.js";
++
++// A real bcrypt hash of a random value. Comparing against it when the admin
++// does not exist keeps login timing similar and avoids name enumeration.
++const DUMMY_PASSWORD_HASH = "$2b$12$C6UzMDM.H6dfI/f/IKcEeO7ZDyQvQvQvQvQvQvQvQvQvQvQvQvQvQ";
++
++const invalidCredentials = () =>
++  new AppError(401, "INVALID_CREDENTIALS", "Invalid admin name or password");
++
++async function audit(
++  event: AuditEvent,
++  adminId: string | null,
++  context: RequestContext,
++  metadata: Record<string, unknown> = {},
++): Promise<void> {
++  try {
++    await AuditLog.create({
++      admin: adminId,
++      event,
++      requestId: context.requestId,
++      ipAddress: context.ipAddress,
++      metadata,
++    });
++  } catch (error) {
++    logger.error({ err: error, event }, "Failed to write audit log");
++  }
++}
++
++function toPublicAdmin(admin: {
++  _id: unknown;
++  adminName: string;
++  lastLoginAt?: Date | null;
++}): PublicAdmin {
++  return {
++    id: String(admin._id),
++    adminName: admin.adminName,
++    role: ADMIN_ROLE,
++    lastLoginAt: admin.lastLoginAt ? new Date(admin.lastLoginAt).toISOString() : null,
++  };
++}
++
++async function registerFailedAttempt(adminId: string, context: RequestContext): Promise<void> {
++  const now = new Date();
++  // Atomic increment; the lock check below is a second conditional update so
++  // concurrent attempts cannot slip past the lockout threshold.
++  const updated = await Admin.findOneAndUpdate(
++    {
++      _id: adminId,
++      $or: [{ lockedUntil: null }, { lockedUntil: { $lte: now } }],
++    },
++    { $inc: { failedLoginAttempts: 1 } },
++    { returnDocument: 'after' },
++  ).lean();
++
++  if (!updated || updated.failedLoginAttempts < env.LOGIN_MAX_ATTEMPTS) return;
++
++  const lockedUntil = new Date(now.getTime() + env.LOGIN_LOCK_MINUTES * 60_000);
++  const locked = await Admin.findOneAndUpdate(
++    {
++      _id: adminId,
++      failedLoginAttempts: { $gte: env.LOGIN_MAX_ATTEMPTS },
++      $or: [{ lockedUntil: null }, { lockedUntil: { $lte: now } }],
++    },
++    { $set: { lockedUntil, failedLoginAttempts: 0 } },
++    { returnDocument: 'after' },
++  ).lean();
++
++  if (locked) {
++    await audit("ACCOUNT_LOCKED", adminId, context, {
++      lockMinutes: env.LOGIN_LOCK_MINUTES,
++    });
++  }
++}
++
++export async function loginAdmin(
++  input: LoginInput,
++  context: RequestContext,
++): Promise<{ admin: PublicAdmin; sessionToken: string; expiresAt: Date }> {
++  const normalizedAdminName = normalizeAdminName(input.adminName);
++  const admin = await Admin.findOne({ normalizedAdminName }).select("+passwordHash").lean();
++
++  const passwordMatches = await bcrypt.compare(
++    input.password,
++    admin?.passwordHash ?? DUMMY_PASSWORD_HASH,
++  );
++
++  const now = new Date();
++  const isLocked = Boolean(admin?.lockedUntil && new Date(admin.lockedUntil) > now);
++
++  if (!admin || !admin.isActive || isLocked || !passwordMatches) {
++    if (admin && admin.isActive && !isLocked && !passwordMatches) {
++      await registerFailedAttempt(String(admin._id), context);
++    }
++    await audit("LOGIN_FAILED", admin ? String(admin._id) : null, context, {
++      reason: !admin
++        ? "unknown_admin"
++        : !admin.isActive
++          ? "inactive_admin"
++          : isLocked
++            ? "account_locked"
++            : "invalid_password",
++    });
++    throw invalidCredentials();
++  }
++
++  const sessionToken = createSessionToken();
++  const expiresAt = new Date(now.getTime() + env.SESSION_TTL_HOURS * 60 * 60_000);
++
++  await Session.create({
++    admin: admin._id,
++    tokenHash: hashSessionToken(sessionToken),
++    expiresAt,
++    ipAddress: context.ipAddress,
++    userAgent: context.userAgent,
++    lastSeenAt: now,
++  });
++
++  const updatedAdmin = await Admin.findByIdAndUpdate(
++    admin._id,
++    {
++      $set: {
++        failedLoginAttempts: 0,
++        lockedUntil: null,
++        lastLoginAt: now,
++        lastLoginIp: context.ipAddress,
++      },
++    },
++    { returnDocument: 'after' },
++  ).lean();
++
++  await audit("LOGIN_SUCCESS", String(admin._id), context);
++
++  return {
++    admin: toPublicAdmin(updatedAdmin ?? admin),
++    sessionToken,
++    expiresAt,
++  };
++}
++
++export async function getAdminBySessionToken(
++  sessionToken: string,
++): Promise<{ admin: PublicAdmin; sessionId: string } | null> {
++  if (!sessionToken) return null;
++
++  const session = await Session.findOne({ tokenHash: hashSessionToken(sessionToken) })
++    .select("+tokenHash")
++    .lean();
++
++  if (!session || session.revokedAt || new Date(session.expiresAt) <= new Date()) {
++    return null;
++  }
++
++  const admin = await Admin.findById(session.admin).lean();
++  if (!admin || !admin.isActive) return null;
++
++  return { admin: toPublicAdmin(admin), sessionId: String(session._id) };
++}
++
++export async function logoutAdmin(
++  sessionId: string,
++  adminId: string,
++  context: RequestContext,
++): Promise<void> {
++  await Session.updateOne(
++    { _id: sessionId, revokedAt: null },
++    { $set: { revokedAt: new Date() } },
++  );
++  await audit("LOGOUT", adminId, context);
++}
++
++export async function changeAdminPassword(
++  adminId: string,
++  input: ChangePasswordInput,
++  context: RequestContext,
++): Promise<void> {
++  const admin = await Admin.findById(adminId).select("+passwordHash").lean();
++  if (!admin || !admin.isActive) {
++    throw new AppError(401, "UNAUTHENTICATED", "Authentication required");
++  }
++
++  const currentMatches = await bcrypt.compare(input.currentPassword, admin.passwordHash);
++  if (!currentMatches) {
++    throw new AppError(400, "INVALID_CURRENT_PASSWORD", "Current password is incorrect");
++  }
++
++  const passwordHash = await bcrypt.hash(input.newPassword, env.BCRYPT_ROUNDS);
++
++  await Admin.updateOne(
++    { _id: adminId },
++    {
++      $set: {
++        passwordHash,
++        passwordChangedAt: new Date(),
++        failedLoginAttempts: 0,
++        lockedUntil: null,
++      },
++    },
++  );
++
++  // Every existing session is revoked, including the current one, so the
++  // admin signs in again with the new password.
++  await Session.updateMany(
++    { admin: adminId, revokedAt: null },
++    { $set: { revokedAt: new Date() } },
++  );
++
++  await audit("PASSWORD_CHANGED", adminId, context);
++}
+diff --git a/Backend/src/modules/auth/auth.types.ts b/Backend/src/modules/auth/auth.types.ts
+new file mode 100644
+index 0000000..c24576a
+--- /dev/null
++++ b/Backend/src/modules/auth/auth.types.ts
+@@ -0,0 +1,14 @@
++import type { ADMIN_ROLE } from "../../constants/auth.js";
++
++export interface PublicAdmin {
++  id: string;
++  adminName: string;
++  role: typeof ADMIN_ROLE;
++  lastLoginAt: string | null;
++}
++
++export interface RequestContext {
++  requestId: string;
++  ipAddress: string | null;
++  userAgent: string | null;
++}
+diff --git a/Backend/src/modules/auth/auth.validation.ts b/Backend/src/modules/auth/auth.validation.ts
+new file mode 100644
+index 0000000..c0715ba
+--- /dev/null
++++ b/Backend/src/modules/auth/auth.validation.ts
+@@ -0,0 +1,40 @@
++import { z } from "zod";
++
++export const adminNameSchema = z
++  .string()
++  .trim()
++  .min(3, "Admin name must be at least 3 characters")
++  .max(40, "Admin name must be at most 40 characters")
++  .regex(/^[\p{L}\p{N}][\p{L}\p{N} ._-]*$/u, "Admin name contains unsupported characters");
++
++export const passwordSchema = z
++  .string()
++  .min(12, "Password must be at least 12 characters")
++  .max(128, "Password must be at most 128 characters")
++  .regex(/[a-z]/, "Password must contain a lowercase letter")
++  .regex(/[A-Z]/, "Password must contain an uppercase letter")
++  .regex(/[0-9]/, "Password must contain a number")
++  .regex(/[^A-Za-z0-9]/, "Password must contain a symbol");
++
++export const loginSchema = z
++  .object({
++    adminName: adminNameSchema,
++    // Login accepts the existing password as-is; strength rules apply when
++    // a password is created or changed, not when it is verified.
++    password: z.string().min(1, "Password is required").max(128),
++  })
++  .strict();
++
++export const changePasswordSchema = z
++  .object({
++    currentPassword: z.string().min(1, "Current password is required").max(128),
++    newPassword: passwordSchema,
++  })
++  .strict()
++  .refine((value) => value.currentPassword !== value.newPassword, {
++    message: "New password must be different from the current password",
++    path: ["newPassword"],
++  });
++
++export type LoginInput = z.infer<typeof loginSchema>;
++export type ChangePasswordInput = z.infer<typeof changePasswordSchema>;
+diff --git a/Backend/src/server.ts b/Backend/src/server.ts
+new file mode 100644
+index 0000000..8b87e80
+--- /dev/null
++++ b/Backend/src/server.ts
+@@ -0,0 +1,54 @@
++import { app } from "./app.js";
++import { env } from "./config/env.js";
++import { logger } from "./config/logger.js";
++import { connectDatabase, disconnectDatabase } from "./database/connection.js";
++import { Admin } from "./models/Admin.js";
++import { AuditLog } from "./models/AuditLog.js";
++import { Session } from "./models/Session.js";
++
++async function start(): Promise<void> {
++  await connectDatabase();
++  // Ensure indexes exist before accepting traffic (also runs in production,
++  // where Mongoose autoIndex is disabled).
++  await Promise.all([Admin.createIndexes(), Session.createIndexes(), AuditLog.createIndexes()]);
++
++  const server = app.listen(env.PORT, () => {
++    logger.info({ port: env.PORT, environment: env.NODE_ENV }, "QSM Trading API started");
++  });
++
++  let shuttingDown = false;
++  const shutdown = (signal: string): void => {
++    if (shuttingDown) return;
++    shuttingDown = true;
++    logger.info({ signal }, "Shutting down gracefully");
++
++    server.close(() => {
++      disconnectDatabase()
++        .then(() => process.exit(0))
++        .catch((error: unknown) => {
++          logger.error({ err: error }, "Error during shutdown");
++          process.exit(1);
++        });
++    });
++
++    setTimeout(() => process.exit(1), 15_000).unref();
++  };
++
++  process.on("SIGTERM", () => shutdown("SIGTERM"));
++  process.on("SIGINT", () => shutdown("SIGINT"));
++}
++
++process.on("unhandledRejection", (reason) => {
++  logger.error({ err: reason }, "Unhandled promise rejection");
++  process.exit(1);
++});
++
++process.on("uncaughtException", (error) => {
++  logger.error({ err: error }, "Uncaught exception");
++  process.exit(1);
++});
++
++start().catch((error: unknown) => {
++  logger.error({ err: error }, "Failed to start QSM Trading API");
++  process.exit(1);
++});
+diff --git a/Backend/src/types/express.d.ts b/Backend/src/types/express.d.ts
+new file mode 100644
+index 0000000..d2bc6fb
+--- /dev/null
++++ b/Backend/src/types/express.d.ts
+@@ -0,0 +1,17 @@
++import type { ADMIN_ROLE } from "../constants/auth.js";
++
++declare global {
++  namespace Express {
++    interface Request {
++      requestId: string;
++      admin?: {
++        id: string;
++        adminName: string;
++        role: typeof ADMIN_ROLE;
++      };
++      sessionId?: string;
++    }
++  }
++}
++
++export {};
+diff --git a/Backend/src/utils/AppError.ts b/Backend/src/utils/AppError.ts
+new file mode 100644
+index 0000000..80abfc0
+--- /dev/null
++++ b/Backend/src/utils/AppError.ts
+@@ -0,0 +1,13 @@
++export class AppError extends Error {
++  readonly statusCode: number;
++  readonly code: string;
++  readonly details?: unknown;
++
++  constructor(statusCode: number, code: string, message: string, details?: unknown) {
++    super(message);
++    this.name = "AppError";
++    this.statusCode = statusCode;
++    this.code = code;
++    this.details = details;
++  }
++}
+diff --git a/Backend/src/utils/response.ts b/Backend/src/utils/response.ts
+new file mode 100644
+index 0000000..87525c1
+--- /dev/null
++++ b/Backend/src/utils/response.ts
+@@ -0,0 +1,14 @@
++import type { Response } from "express";
++
++export function sendSuccess<T>(
++  res: Response,
++  statusCode: number,
++  message: string,
++  data?: T,
++): Response {
++  return res.status(statusCode).json({
++    success: true,
++    message,
++    ...(data === undefined ? {} : { data }),
++  });
++}
+diff --git a/Backend/src/utils/sessionToken.ts b/Backend/src/utils/sessionToken.ts
+new file mode 100644
+index 0000000..1d03734
+--- /dev/null
++++ b/Backend/src/utils/sessionToken.ts
+@@ -0,0 +1,9 @@
++import { createHash, randomBytes } from "node:crypto";
++
++export function createSessionToken(): string {
++  return randomBytes(32).toString("base64url");
++}
++
++export function hashSessionToken(token: string): string {
++  return createHash("sha256").update(token).digest("hex");
++}
+diff --git a/Backend/tests/auth.test.ts b/Backend/tests/auth.test.ts
+new file mode 100644
+index 0000000..c8151e9
+--- /dev/null
++++ b/Backend/tests/auth.test.ts
+@@ -0,0 +1,306 @@
++import { mkdtempSync, rmSync } from "node:fs";
++import { join } from "node:path";
++import express from "express";
++import mongoose from "mongoose";
++import request from "supertest";
++import { MongoMemoryServer } from "mongodb-memory-server";
++import { provisionInitialAdmins } from "../scripts/create-admins.js";
++import { app } from "../src/app.js";
++import { connectDatabase, disconnectDatabase } from "../src/database/connection.js";
++import { createLoginRateLimiter } from "../src/middlewares/rateLimit.js";
++import { Admin } from "../src/models/Admin.js";
++import { AuditLog } from "../src/models/AuditLog.js";
++import { Session } from "../src/models/Session.js";
++
++const ADMIN_ONE = { adminName: "QSM Admin One", password: "Str0ng!PasswordOne" };
++const ADMIN_TWO = { adminName: "QSM Admin Two", password: "Str0ng!PasswordTwo" };
++
++let mongo: MongoMemoryServer;
++let mongoDbPath: string;
++
++type Agent = ReturnType<typeof request.agent>;
++
++async function csrfToken(agent: Agent): Promise<string> {
++  const response = await agent.get("/api/v1/auth/csrf").expect(200);
++  return response.body.data.csrfToken as string;
++}
++
++async function login(
++  agent: Agent,
++  adminName: string,
++  password: string,
++): Promise<request.Response> {
++  const token = await csrfToken(agent);
++  return agent
++    .post("/api/v1/auth/login")
++    .set("x-csrf-token", token)
++    .send({ adminName, password });
++}
++
++beforeAll(async () => {
++  // Keep the test database inside node_modules (git-ignored) instead of the
++  // system temp folder, which can be too small for MongoDB on some machines.
++  mongoDbPath = mkdtempSync(join(process.cwd(), "node_modules", ".tmp-mongo-"));
++  mongo = await MongoMemoryServer.create({ instance: { dbPath: mongoDbPath } });
++  await connectDatabase(mongo.getUri());
++  await Promise.all([Admin.createIndexes(), Session.createIndexes(), AuditLog.createIndexes()]);
++});
++
++afterAll(async () => {
++  await disconnectDatabase();
++  await mongo.stop();
++  rmSync(mongoDbPath, { recursive: true, force: true });
++});
++
++beforeEach(async () => {
++  await Promise.all([Admin.deleteMany({}), Session.deleteMany({}), AuditLog.deleteMany({})]);
++});
++
++describe("health and routing", () => {
++  it("returns health without sensitive details", async () => {
++    const response = await request(app).get("/api/v1/health").expect(200);
++    expect(response.body.success).toBe(true);
++    expect(response.body.data.status).toBe("ok");
++    expect(response.body.data.database).toBe("connected");
++    expect(JSON.stringify(response.body)).not.toContain("mongodb");
++  });
++
++  it("returns a consistent 404 body", async () => {
++    const response = await request(app).get("/api/v1/does-not-exist").expect(404);
++    expect(response.body).toMatchObject({ success: false, code: "NOT_FOUND" });
++  });
++
++  it("allows configured CORS origins and rejects others", async () => {
++    const allowed = await request(app)
++      .get("/api/v1/health")
++      .set("Origin", "http://localhost:5173")
++      .expect(200);
++    expect(allowed.headers["access-control-allow-origin"]).toBe("http://localhost:5173");
++    expect(allowed.headers["access-control-allow-credentials"]).toBe("true");
++
++    const blocked = await request(app)
++      .get("/api/v1/health")
++      .set("Origin", "https://evil.example.com");
++    expect(blocked.headers["access-control-allow-origin"]).toBeUndefined();
++  });
++});
++
++describe("initial admin provisioning", () => {
++  it("creates exactly two admins with hashed passwords", async () => {
++    const result = await provisionInitialAdmins([ADMIN_ONE, ADMIN_TWO]);
++    expect(result.created).toHaveLength(2);
++    expect(await Admin.countDocuments()).toBe(2);
++
++    const stored = await Admin.findOne({ normalizedAdminName: "qsm admin one" })
++      .select("+passwordHash")
++      .lean();
++    expect(stored?.passwordHash).toBeTruthy();
++    expect(stored?.passwordHash).not.toContain(ADMIN_ONE.password);
++    expect(stored?.role).toBe("SUPER_ADMIN");
++  });
++
++  it("is safe to rerun and never overwrites existing credentials", async () => {
++    await provisionInitialAdmins([ADMIN_ONE, ADMIN_TWO]);
++    const rerun = await provisionInitialAdmins([
++      { adminName: ADMIN_ONE.adminName, password: "Different!Password1" },
++      { adminName: ADMIN_TWO.adminName, password: "Different!Password2" },
++    ]);
++    expect(rerun.created).toHaveLength(0);
++    expect(rerun.alreadyExisted).toHaveLength(2);
++    expect(await Admin.countDocuments()).toBe(2);
++
++    const agent = request.agent(app);
++    await login(agent, ADMIN_ONE.adminName, ADMIN_ONE.password).then((res) =>
++      expect(res.status).toBe(200),
++    );
++  });
++
++  it("rejects duplicate admin names and weak passwords", async () => {
++    await expect(provisionInitialAdmins([ADMIN_ONE, ADMIN_ONE])).rejects.toThrow(
++      /different admin names/,
++    );
++    await expect(
++      provisionInitialAdmins([{ adminName: "Admin A", password: "weak" }, ADMIN_TWO]),
++    ).rejects.toThrow(/password policy/);
++  });
++
++  it("refuses further setup once two different admins exist", async () => {
++    await provisionInitialAdmins([ADMIN_ONE, ADMIN_TWO]);
++    await expect(
++      provisionInitialAdmins([
++        { adminName: "Third Admin", password: "Str0ng!PasswordThree" },
++        { adminName: "Fourth Admin", password: "Str0ng!PasswordFour" },
++      ]),
++    ).rejects.toThrow(/already complete/);
++  });
++});
++
++describe("admin authentication", () => {
++  beforeEach(async () => {
++    await provisionInitialAdmins([ADMIN_ONE, ADMIN_TWO]);
++  });
++
++  it("logs in with admin name and password and sets an HTTP-only cookie", async () => {
++    const agent = request.agent(app);
++    const response = await login(agent, ADMIN_ONE.adminName, ADMIN_ONE.password);
++    expect(response.status).toBe(200);
++    expect(response.body.data.admin).toMatchObject({
++      adminName: ADMIN_ONE.adminName,
++      role: "SUPER_ADMIN",
++    });
++    expect(JSON.stringify(response.body)).not.toContain("passwordHash");
++
++    const cookies = response.headers["set-cookie"] as unknown as string[];
++    const sessionCookie = cookies.find((cookie) => cookie.startsWith("qsm_session="));
++    expect(sessionCookie).toContain("HttpOnly");
++    expect(sessionCookie).toContain("SameSite=Lax");
++
++    const me = await agent.get("/api/v1/auth/me").expect(200);
++    expect(me.body.data.admin.adminName).toBe(ADMIN_ONE.adminName);
++  });
++
++  it("each administrator sees their own identity", async () => {
++    const agent = request.agent(app);
++    await login(agent, ADMIN_TWO.adminName, ADMIN_TWO.password);
++    const me = await agent.get("/api/v1/auth/me").expect(200);
++    expect(me.body.data.admin.adminName).toBe(ADMIN_TWO.adminName);
++  });
++
++  it("rejects invalid name and invalid password with the same generic error", async () => {
++    const unknown = await login(request.agent(app), "No Such Admin", ADMIN_ONE.password);
++    const wrongPassword = await login(request.agent(app), ADMIN_ONE.adminName, "Wrong!Password1");
++
++    for (const response of [unknown, wrongPassword]) {
++      expect(response.status).toBe(401);
++      expect(response.body).toMatchObject({
++        success: false,
++        code: "INVALID_CREDENTIALS",
++        message: "Invalid admin name or password",
++      });
++    }
++  });
++
++  it("validates missing credentials and rejects unexpected fields", async () => {
++    const agent = request.agent(app);
++    const token = await csrfToken(agent);
++
++    const missing = await agent
++      .post("/api/v1/auth/login")
++      .set("x-csrf-token", token)
++      .send({ adminName: ADMIN_ONE.adminName });
++    expect(missing.status).toBe(400);
++    expect(missing.body.code).toBe("VALIDATION_ERROR");
++
++    const massAssignment = await agent
++      .post("/api/v1/auth/login")
++      .set("x-csrf-token", token)
++      .send({ ...ADMIN_ONE, role: "SUPER_ADMIN", isActive: true });
++    expect(massAssignment.status).toBe(400);
++  });
++
++  it("rejects malformed JSON safely", async () => {
++    const agent = request.agent(app);
++    const token = await csrfToken(agent);
++    const response = await agent
++      .post("/api/v1/auth/login")
++      .set("x-csrf-token", token)
++      .set("Content-Type", "application/json")
++      .send("{not-json");
++    expect(response.status).toBe(400);
++    expect(response.body.code).toBe("BAD_REQUEST");
++  });
++
++  it("requires a CSRF token for login", async () => {
++    const response = await request(app).post("/api/v1/auth/login").send(ADMIN_ONE);
++    expect(response.status).toBe(403);
++    expect(response.body.code).toBe("CSRF_VALIDATION_FAILED");
++  });
++
++  it("protects authenticated endpoints and invalidates the session on logout", async () => {
++    await request(app).get("/api/v1/auth/me").expect(401);
++
++    const agent = request.agent(app);
++    await login(agent, ADMIN_ONE.adminName, ADMIN_ONE.password);
++    await agent.get("/api/v1/auth/me").expect(200);
++
++    const token = await csrfToken(agent);
++    await agent.post("/api/v1/auth/logout").set("x-csrf-token", token).expect(200);
++    await agent.get("/api/v1/auth/me").expect(401);
++
++    const events = await AuditLog.find({}).select("event").lean();
++    expect(events.map((entry) => entry.event)).toContain("LOGOUT");
++    expect(events.map((entry) => entry.event)).toContain("LOGIN_SUCCESS");
++  });
++
++  it("locks the account after repeated failed attempts", async () => {
++    for (let attempt = 0; attempt < 5; attempt += 1) {
++      const response = await login(request.agent(app), ADMIN_ONE.adminName, "Wrong!Password1");
++      expect(response.status).toBe(401);
++    }
++
++    const locked = await login(request.agent(app), ADMIN_ONE.adminName, ADMIN_ONE.password);
++    expect(locked.status).toBe(401);
++    expect(locked.body.code).toBe("INVALID_CREDENTIALS");
++
++    const admin = await Admin.findOne({ normalizedAdminName: "qsm admin one" }).lean();
++    expect(admin?.lockedUntil).toBeTruthy();
++    expect(new Date(admin?.lockedUntil as Date).getTime()).toBeGreaterThan(Date.now());
++
++    const lockEvents = await AuditLog.countDocuments({ event: "ACCOUNT_LOCKED" });
++    expect(lockEvents).toBe(1);
++    const failedEvents = await AuditLog.countDocuments({ event: "LOGIN_FAILED" });
++    expect(failedEvents).toBeGreaterThanOrEqual(5);
++  });
++
++  it("changes the password, revokes sessions, and rejects the old password", async () => {
++    const agent = request.agent(app);
++    await login(agent, ADMIN_ONE.adminName, ADMIN_ONE.password);
++
++    let token = await csrfToken(agent);
++    const wrongCurrent = await agent
++      .post("/api/v1/auth/change-password")
++      .set("x-csrf-token", token)
++      .send({ currentPassword: "Wrong!Password1", newPassword: "NewStr0ng!Password" });
++    expect(wrongCurrent.status).toBe(400);
++    expect(wrongCurrent.body.code).toBe("INVALID_CURRENT_PASSWORD");
++
++    token = await csrfToken(agent);
++    await agent
++      .post("/api/v1/auth/change-password")
++      .set("x-csrf-token", token)
++      .send({ currentPassword: ADMIN_ONE.password, newPassword: "NewStr0ng!Password" })
++      .expect(200);
++
++    await agent.get("/api/v1/auth/me").expect(401);
++
++    const oldPassword = await login(request.agent(app), ADMIN_ONE.adminName, ADMIN_ONE.password);
++    expect(oldPassword.status).toBe(401);
++
++    const newPassword = await login(
++      request.agent(app),
++      ADMIN_ONE.adminName,
++      "NewStr0ng!Password",
++    );
++    expect(newPassword.status).toBe(200);
++
++    expect(await AuditLog.countDocuments({ event: "PASSWORD_CHANGED" })).toBe(1);
++  });
++
++  it("rate limits repeated login attempts", async () => {
++    const limitedApp = express();
++    limitedApp.use(express.json());
++    limitedApp.post("/login", createLoginRateLimiter(2), (_req, res) => {
++      res.status(401).json({ success: false });
++    });
++
++    await request(limitedApp).post("/login").send({}).expect(401);
++    await request(limitedApp).post("/login").send({}).expect(401);
++    const limited = await request(limitedApp).post("/login").send({});
++    expect(limited.status).toBe(429);
++    expect(limited.body.code).toBe("RATE_LIMITED");
++  });
++
++  it("keeps the database connection usable", () => {
++    expect(mongoose.connection.readyState).toBe(1);
++  });
++});
+diff --git a/Backend/tests/setup-env.ts b/Backend/tests/setup-env.ts
+new file mode 100644
+index 0000000..47be64f
+--- /dev/null
++++ b/Backend/tests/setup-env.ts
+@@ -0,0 +1,10 @@
++// Test-only environment. These values are never used outside automated tests
++// and the database is an in-memory instance created by the test suite.
++process.env.NODE_ENV = "test";
++process.env.MONGODB_URI =
++  process.env.MONGODB_URI ?? "mongodb://127.0.0.1:27017/qsm_trading_test";
++process.env.CSRF_SECRET =
++  process.env.CSRF_SECRET ?? "test-only-csrf-secret-at-least-32-characters";
++process.env.CORS_ORIGINS = process.env.CORS_ORIGINS ?? "http://localhost:5173";
++process.env.BCRYPT_ROUNDS = process.env.BCRYPT_ROUNDS ?? "10";
++process.env.LOGIN_RATE_LIMIT_MAX = process.env.LOGIN_RATE_LIMIT_MAX ?? "1000";
+diff --git a/Backend/tsconfig.build.json b/Backend/tsconfig.build.json
+new file mode 100644
+index 0000000..733ef57
+--- /dev/null
++++ b/Backend/tsconfig.build.json
+@@ -0,0 +1 @@
++{"extends": "./tsconfig.json", "compilerOptions": {"rootDir": "src", "outDir": "dist", "types": ["node"]}, "include": ["src/**/*.ts"]}
+diff --git a/Backend/tsconfig.json b/Backend/tsconfig.json
+new file mode 100644
+index 0000000..49e3151
+--- /dev/null
++++ b/Backend/tsconfig.json
+@@ -0,0 +1 @@
++{"compilerOptions":{"declaration":false,"esModuleInterop":true,"forceConsistentCasingInFileNames":true,"lib":["ES2023"],"module":"NodeNext","moduleResolution":"NodeNext","noUncheckedIndexedAccess":true,"outDir":"dist","resolveJsonModule":true,"rootDir":".","skipLibCheck":true,"sourceMap":true,"strict":true,"target":"ES2023","types":["node","vitest/globals"]},"include":["src/**/*.ts","scripts/**/*.ts","tests/**/*.ts","vitest.config.ts"]}
+\ No newline at end of file
+diff --git a/Backend/vitest.config.ts b/Backend/vitest.config.ts
+new file mode 100644
+index 0000000..5b27ca8
+--- /dev/null
++++ b/Backend/vitest.config.ts
+@@ -0,0 +1,13 @@
++import { defineConfig } from "vitest/config";
++
++export default defineConfig({
++  test: {
++    environment: "node",
++    globals: true,
++    setupFiles: ["./tests/setup-env.ts"],
++    testTimeout: 60_000,
++    hookTimeout: 120_000,
++    pool: "forks",
++    fileParallelism: false,
++  },
++});
+diff --git a/README.md b/README.md
+new file mode 100644
+index 0000000..d5429d0
+--- /dev/null
++++ b/README.md
+@@ -0,0 +1,229 @@
++# QSM Trading — Inventory & Accounting System
++
++Production-ready foundation for the QSM Trading platform: a premium
++light-green (Light Green + Mint Green + Forest Green + White) admin
++application with secure administrator authentication. Inventory, purchasing,
++sales, shipping and accounting modules are added on top of this foundation.
++
++## Architecture
++
++```
++QSM-Trading/
++├── Backend/                 Node.js + Express + TypeScript API
++│   ├── src/
++│   │   ├── config/          Environment validation, structured logging
++│   │   ├── database/        MongoDB (Mongoose) connection management
++│   │   ├── modules/auth/    Controller, service, routes, validation, types
++│   │   ├── middlewares/     Auth, CSRF, rate limiting, errors, request IDs
++│   │   ├── models/          Admin, Session, AuditLog
++│   │   ├── utils/           Errors, responses, session tokens
++│   │   ├── constants/       Cookie names and roles
++│   │   ├── types/           Express request augmentation
++│   │   ├── app.ts           Express application configuration
++│   │   └── server.ts        Startup, index creation, graceful shutdown
++│   ├── scripts/
++│   │   └── create-admins.ts Private initial-admin provisioning (no HTTP route)
++│   └── tests/               Vitest + Supertest (in-memory MongoDB)
++└── frontend/                React + TypeScript + Vite
++    ├── src/
++    │   ├── app/             Router (lazy-loaded routes)
++    │   ├── components/ui/   shadcn/ui-style primitives (Button, Input, …)
++    │   ├── components/shared/ Logo, StatusBadge, NotFoundPage
++    │   ├── features/auth/   Login page, protected route, service, schemas
++    │   ├── features/dashboard/  Admin dashboard
++    │   ├── features/account/    Change password
++    │   ├── layouts/         Forest-green admin shell (sidebar + top bar)
++    │   ├── lib/             Axios API client with CSRF handling
++    │   └── styles/          Design tokens (Tailwind CSS v4 theme)
++    └── e2e/                 Playwright end-to-end tests
++```
++
++### Technology stack
++
++- **Frontend:** React 19, TypeScript, Vite, Tailwind CSS v4, shadcn/ui-style
++  components, React Router, Axios, TanStack Query, React Hook Form, Zod,
++  Lucide React, Sonner, date-fns, Inter font.
++- **Backend:** Node.js, Express 5, TypeScript, MongoDB Atlas, Mongoose, Zod,
++  bcryptjs, secure HTTP-only cookie sessions, Helmet, CORS allowlist,
++  express-rate-limit, Pino logging, Compression, Cookie Parser, csrf-csrf.
++- **Testing:** Vitest, Supertest, React Testing Library, User Event,
++  Playwright, mongodb-memory-server (tests never touch a real database).
++
++### Design system
++
++All colors are centralized as design tokens in `frontend/src/styles/index.css`:
++
++| Token | HEX | Purpose |
++|---|---|---|
++| Forest Green | `#174B35` | Sidebar, headings, strong accents |
++| Primary Green | `#48A878` | Primary buttons, active states |
++| Mint Green | `#DDF3E5` | Selected backgrounds, highlights |
++| Pale Green | `#F4F9F5` | Application background |
++| White | `#FFFFFF` | Cards, forms, tables, modals |
++| Dark Text | `#202D25` | Primary text |
++| Secondary Text | `#6B7C71` | Descriptions |
++| Border | `#E5EDE7` | Dividers and borders |
++
++Status colors: Success `#16A36A`, Warning `#F59E0B`, Danger `#DC4545`,
++Information `#3685C8`. Status is always shown with a text label, never color
++alone. Components must use the token utilities (`bg-forest`, `bg-primary`,
++`bg-mint`, `bg-pale`, `text-ink`, `text-secondary`, `border-line`) instead of
++hard-coded hex values.
++
++## Prerequisites
++
++- Node.js 20 or newer
++- A MongoDB Atlas cluster (or any MongoDB 7+ instance) with a dedicated
++  database user
++
++## MongoDB Atlas setup
++
++1. Create a cluster in [MongoDB Atlas](https://www.mongodb.com/atlas).
++2. Under **Database Access**, create a dedicated user with read/write access
++   to the `qsm_trading` database only.
++3. Under **Network Access**, allow your server's IP address (avoid
++   `0.0.0.0/0` in production).
++4. Copy the connection string; it becomes `MONGODB_URI` in `Backend/.env`.
++
++## Installation
++
++```bash
++cd Backend && npm install
++cd ../frontend && npm install
++```
++
++## Environment variables
++
++Backend — copy `Backend/.env.example` to `Backend/.env`:
++
++| Variable | Purpose |
++|---|---|
++| `NODE_ENV` | `development`, `test`, or `production` |
++| `PORT` | API port (default `5000`) |
++| `MONGODB_URI` | MongoDB Atlas connection string |
++| `CORS_ORIGINS` | Comma-separated exact frontend origins |
++| `CSRF_SECRET` | Long random secret (min. 32 characters) |
++| `COOKIE_SECURE` | Empty = auto (on in production); or `true`/`false` |
++| `COOKIE_SAMESITE` | `lax`, `strict`, or `none` (see deployment notes) |
++| `SESSION_TTL_HOURS` | Session lifetime (default `12`) |
++| `BCRYPT_ROUNDS` | Password hashing cost (default `12`) |
++| `LOGIN_MAX_ATTEMPTS` / `LOGIN_LOCK_MINUTES` | Account lockout policy |
++| `LOGIN_RATE_LIMIT_MAX` | Login requests per 15 minutes per IP |
++| `TRUST_PROXY` | Number of trusted proxies (set behind a load balancer) |
++| `ADMIN_1_NAME` … `ADMIN_2_PASSWORD` | Only for initial provisioning |
++
++Frontend — copy `frontend/.env.example` to `frontend/.env`:
++
++| Variable | Purpose |
++|---|---|
++| `VITE_API_BASE_URL` | Backend API base, e.g. `http://localhost:5000/api/v1` |
++
++Never commit real `.env` files; they are git-ignored.
++
++## Create the two initial administrators
++
++There is **no public registration**. QSM Trading starts with exactly two
++`SUPER_ADMIN` accounts, created by a private script:
++
++1. Set `ADMIN_1_NAME`, `ADMIN_1_PASSWORD`, `ADMIN_2_NAME`, `ADMIN_2_PASSWORD`
++   in `Backend/.env`. Passwords need 12+ characters with uppercase, lowercase,
++   a number, and a symbol.
++2. Run:
++
++   ```bash
++   cd Backend
++   npm run create-admins
++   ```
++
++3. **Remove the four `ADMIN_*` values from `Backend/.env`.**
++
++The script is safe to rerun: existing accounts are never overwritten, and it
++refuses to create further administrators once setup is complete. Admins sign
++in with **Admin Name + Password** only (no email).
++
++## Development
++
++```bash
++# Terminal 1 — backend (Nodemon + tsx, development only)
++cd Backend && npm run dev
++
++# Terminal 2 — frontend
++cd frontend && npm run dev
++```
++
++Frontend: <http://localhost:5173> · API: <http://localhost:5000/api/v1>
++
++## Production build
++
++```bash
++cd Backend && npm run build && npm start        # compiled JS, no Nodemon
++cd frontend && npm run build                     # static files in dist/
++```
++
++Serve `frontend/dist` with any static host and configure an SPA fallback so
++unknown paths return `index.html` (required for React Router deep links).
++
++### CORS and cookie deployment notes
++
++- Set `CORS_ORIGINS` to the exact production frontend origin(s).
++- If the frontend and API share a registrable domain (e.g.
++  `app.example.com` + `api.example.com`), `COOKIE_SAMESITE=lax` works.
++- If they are on different domains, browsers treat the session cookie as
++  cross-site: set `COOKIE_SAMESITE=none` and `COOKIE_SECURE=true`, and serve
++  the API over HTTPS. `SameSite=None` cookies are rejected without `Secure`.
++- In production, `NODE_ENV=production` makes cookies HTTPS-only by default
++  and suppresses stack traces in error responses.
++
++## API endpoints
++
++Base path: `/api/v1`. Responses use a consistent shape:
++`{ success, message, data? }` on success and
++`{ success: false, message, code, requestId }` on error.
++
++| Method | Endpoint | Auth | Purpose |
++|---|---|---|---|
++| GET | `/health` | — | Health status (no sensitive details) |
++| GET | `/auth/csrf` | — | Issue a CSRF token for mutating requests |
++| POST | `/auth/login` | — | Sign in with admin name + password |
++| GET | `/auth/me` | Cookie | Current authenticated admin |
++| POST | `/auth/logout` | Cookie + CSRF | Revoke the current session |
++| POST | `/auth/change-password` | Cookie + CSRF | Change password; revokes all sessions |
++
++Mutating requests must send the CSRF token in the `x-csrf-token` header. The
++frontend API client (`frontend/src/lib/api.ts`) handles this automatically,
++including token rotation after login/logout.
++
++## Security
++
++- Passwords hashed with bcrypt; hashes are never returned by the API.
++- Sessions are random tokens stored only as SHA-256 hashes in MongoDB,
++  delivered in HTTP-only cookies; nothing auth-related is kept in
++  `localStorage`.
++- Login rate limiting, atomic account lockout after repeated failures,
++  generic login errors (no admin-name enumeration), timing-equalized
++  password checks.
++- CSRF double-submit protection (csrf-csrf), strict CORS allowlist, Helmet
++  headers, request body size limits, Zod validation with strict schemas
++  (mass-assignment safe), NoSQL-injection-safe queries.
++- Audit log records login success/failure, logout, password changes,
++  lockouts, and provisioning — never passwords, tokens, or hashes.
++- The backend is always the final authority for authentication; frontend
++  route guards are UX only.
++
++## Testing
++
++```bash
++cd Backend && npm test        # API + auth tests (in-memory MongoDB)
++cd frontend && npm test       # component tests (React Testing Library)
++```
++
++End-to-end tests (Playwright) run against real servers and a **dedicated
++test database** — never production:
++
++```bash
++cd frontend
++npx playwright install chromium   # first time only
++E2E_ADMIN_NAME="…" E2E_ADMIN_PASSWORD="…" npm run test:e2e
++```
++
++Also available in both packages: `npm run typecheck` and `npm run lint`.
+diff --git a/frontend/.env.example b/frontend/.env.example
+new file mode 100644
+index 0000000..d5c5baf
+--- /dev/null
++++ b/frontend/.env.example
+@@ -0,0 +1,5 @@
++# QSM Trading Frontend environment
++# Copy to .env. Only VITE_ variables are exposed to the browser.
++# Never put backend secrets here.
++
++VITE_API_BASE_URL=http://localhost:5000/api/v1
+diff --git a/frontend/README.md b/frontend/README.md
+index 2d31cb6..ead0af6 100644
+--- a/frontend/README.md
++++ b/frontend/README.md
+@@ -1,75 +1,15 @@
+-# React + TypeScript + Vite
++# QSM Trading Frontend
+ 
+-This template provides a minimal setup to get React working in Vite with HMR and some ESLint rules.
++React + TypeScript + Vite frontend for the QSM Trading Inventory &
++Accounting System.
+ 
+-Currently, two official plugins are available:
++See the [root README](../README.md) for architecture, environment setup,
++development and production commands, and testing instructions.
+ 
+-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
+-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
+-
+-## React Compiler
+-
+-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
+-
+-## Expanding the ESLint configuration
+-
+-If you are developing a production application, we recommend updating the configuration to enable type-aware lint rules:
+-
+-```js
+-export default defineConfig([
+-  globalIgnores(['dist']),
+-  {
+-    files: ['**/*.{ts,tsx}'],
+-    extends: [
+-      // Other configs...
+-
+-      // Remove tseslint.configs.recommended and replace with this
+-      tseslint.configs.recommendedTypeChecked,
+-      // Alternatively, use this for stricter rules
+-      tseslint.configs.strictTypeChecked,
+-      // Optionally, add this for stylistic rules
+-      tseslint.configs.stylisticTypeChecked,
+-
+-      // Other configs...
+-    ],
+-    languageOptions: {
+-      parserOptions: {
+-        project: ['./tsconfig.node.json', './tsconfig.app.json'],
+-        tsconfigRootDir: import.meta.dirname,
+-      },
+-      // other options...
+-    },
+-  },
+-])
+-
+-```
+-
+-You can also install [eslint-plugin-react-x](https://npmx.dev/package/eslint-plugin-react-x) and [eslint-plugin-react-dom](https://npmx.dev/package/eslint-plugin-react-dom) for React-specific lint rules:
+-
+-```js
+-// eslint.config.js
+-import reactX from 'eslint-plugin-react-x'
+-import reactDom from 'eslint-plugin-react-dom'
+-
+-export default defineConfig([
+-  globalIgnores(['dist']),
+-  {
+-    files: ['**/*.{ts,tsx}'],
+-    extends: [
+-      // Other configs...
+-      // Enable lint rules for React
+-      reactX.configs['recommended-typescript'],
+-      // Enable lint rules for React DOM
+-      reactDom.configs.recommended,
+-    ],
+-    languageOptions: {
+-      parserOptions: {
+-        project: ['./tsconfig.node.json', './tsconfig.app.json'],
+-        tsconfigRootDir: import.meta.dirname,
+-      },
+-      // other options...
+-    },
+-  },
+-])
++Quick start:
+ 
++```bash
++npm install
++cp .env.example .env   # set VITE_API_BASE_URL if the API is not on localhost:5000
++npm run dev
+ ```
+diff --git a/frontend/components.json b/frontend/components.json
+new file mode 100644
+index 0000000..31c17d1
+--- /dev/null
++++ b/frontend/components.json
+@@ -0,0 +1 @@
++{"$schema":"https://ui.shadcn.com/schema.json","aliases":{"components":"@/components","hooks":"@/hooks","lib":"@/lib","ui":"@/components/ui","utils":"@/lib/utils"},"iconLibrary":"lucide","rsc":false,"style":"new-york","tailwind":{"baseColor":"neutral","config":"","css":"src/styles/index.css","cssVariables":true,"prefix":""},"tsx":true}
+\ No newline at end of file
+diff --git a/frontend/e2e/auth.spec.ts b/frontend/e2e/auth.spec.ts
+new file mode 100644
+index 0000000..ad18b06
+--- /dev/null
++++ b/frontend/e2e/auth.spec.ts
+@@ -0,0 +1,58 @@
++import { expect, test } from "@playwright/test";
++
++const adminName = process.env.E2E_ADMIN_NAME;
++const adminPassword = process.env.E2E_ADMIN_PASSWORD;
++const admin2Name = process.env.E2E_ADMIN_2_NAME;
++const admin2Password = process.env.E2E_ADMIN_2_PASSWORD;
++
++test.describe("admin authentication", () => {
++  test("unauthenticated visitors cannot access the dashboard", async ({ page }) => {
++    await page.goto("/admin/dashboard");
++    await expect(page).toHaveURL(/\/login$/);
++    await expect(page.getByRole("heading", { name: /welcome back/i })).toBeVisible();
++  });
++
++  test("invalid credentials are rejected", async ({ page }) => {
++    test.skip(!adminName, "E2E_ADMIN_NAME is not set");
++    await page.goto("/login");
++    await page.getByLabel(/admin name/i).fill(adminName as string);
++    await page.getByLabel(/^password/i).fill("Wrong!Password1");
++    await page.getByRole("button", { name: /sign in/i }).click();
++    await expect(page.getByRole("alert")).toContainText("Invalid admin name or password");
++    await expect(page).toHaveURL(/\/login$/);
++  });
++
++  test("administrator can sign in, see their identity, and sign out", async ({ page }) => {
++    test.skip(!adminName || !adminPassword, "E2E admin credentials are not set");
++    await page.goto("/login");
++    await page.getByLabel(/admin name/i).fill(adminName as string);
++    await page.getByLabel(/^password/i).fill(adminPassword as string);
++    await page.getByRole("button", { name: /sign in/i }).click();
++
++    await expect(page).toHaveURL(/\/admin\/dashboard$/);
++    await expect(page.getByText(adminName as string).first()).toBeVisible();
++
++    await page.getByRole("button", { name: /sign out/i }).click();
++    await expect(page).toHaveURL(/\/login$/);
++
++    await page.goto("/admin/dashboard");
++    await expect(page).toHaveURL(/\/login$/);
++  });
++
++  test("second administrator sees their own identity", async ({ page }) => {
++    test.skip(!admin2Name || !admin2Password, "E2E second admin credentials are not set");
++    await page.goto("/login");
++    await page.getByLabel(/admin name/i).fill(admin2Name as string);
++    await page.getByLabel(/^password/i).fill(admin2Password as string);
++    await page.getByRole("button", { name: /sign in/i }).click();
++
++    await expect(page).toHaveURL(/\/admin\/dashboard$/);
++    await expect(page.getByText(admin2Name as string).first()).toBeVisible();
++  });
++
++  test("direct API requests cannot bypass authentication", async ({ request }) => {
++    const apiBase = process.env.E2E_API_BASE_URL ?? "http://localhost:5000/api/v1";
++    const response = await request.get(`${apiBase}/auth/me`);
++    expect(response.status()).toBe(401);
++  });
++});
+diff --git a/frontend/eslint.config.js b/frontend/eslint.config.js
+index ef614d2..1e7be2d 100644
+--- a/frontend/eslint.config.js
++++ b/frontend/eslint.config.js
+@@ -1,14 +1,14 @@
+-import js from '@eslint/js'
+-import globals from 'globals'
+-import reactHooks from 'eslint-plugin-react-hooks'
+-import reactRefresh from 'eslint-plugin-react-refresh'
+-import tseslint from 'typescript-eslint'
+-import { defineConfig, globalIgnores } from 'eslint/config'
++import js from "@eslint/js";
++import globals from "globals";
++import reactHooks from "eslint-plugin-react-hooks";
++import reactRefresh from "eslint-plugin-react-refresh";
++import tseslint from "typescript-eslint";
++import { defineConfig, globalIgnores } from "eslint/config";
+ 
+ export default defineConfig([
+-  globalIgnores(['dist']),
++  globalIgnores(["dist", "coverage", "playwright-report", "test-results"]),
+   {
+-    files: ['**/*.{ts,tsx}'],
++    files: ["**/*.{ts,tsx}"],
+     extends: [
+       js.configs.recommended,
+       tseslint.configs.recommended,
+@@ -18,5 +18,24 @@ export default defineConfig([
+     languageOptions: {
+       globals: globals.browser,
+     },
++    rules: {
++      "@typescript-eslint/no-unused-vars": [
++        "error",
++        { argsIgnorePattern: "^_", varsIgnorePattern: "^_" },
++      ],
++    },
++  },
++  {
++    // The router module exports the router instance alongside lazy routes.
++    files: ["src/app/router.tsx"],
++    rules: {
++      "react-refresh/only-export-components": "off",
++    },
++  },
++  {
++    files: ["vite.config.ts", "vitest.config.ts", "playwright.config.ts", "e2e/**/*.ts"],
++    languageOptions: {
++      globals: globals.node,
++    },
+   },
+-])
++]);
+diff --git a/frontend/index.html b/frontend/index.html
+index 0fca6f0..1407db2 100644
+--- a/frontend/index.html
++++ b/frontend/index.html
+@@ -4,7 +4,8 @@
+     <meta charset="UTF-8" />
+     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+-    <title>frontend</title>
++    <meta name="description" content="QSM Trading Inventory & Accounting System" />
++    <title>QSM Trading</title>
+   </head>
+   <body>
+     <div id="root"></div>
+diff --git a/frontend/package.json b/frontend/package.json
+index 50e8faf..78d2db2 100644
+--- a/frontend/package.json
++++ b/frontend/package.json
+@@ -1,30 +1 @@
+-{
+-  "name": "frontend",
+-  "private": true,
+-  "version": "0.0.0",
+-  "type": "module",
+-  "scripts": {
+-    "dev": "vite",
+-    "build": "tsc -b && vite build",
+-    "lint": "eslint .",
+-    "preview": "vite preview"
+-  },
+-  "dependencies": {
+-    "react": "^19.3.1",
+-    "react-dom": "^19.3.1"
+-  },
+-  "devDependencies": {
+-    "@eslint/js": "^10.0.1",
+-    "@types/node": "^26.6.12",
+-    "@types/react": "^19.3.4",
+-    "@types/react-dom": "^19.3.0",
+-    "@vitejs/plugin-react": "^6.3.1",
+-    "eslint": "^10.17.0",
+-    "eslint-plugin-react-hooks": "^7.1.1",
+-    "eslint-plugin-react-refresh": "^0.5.8",
+-    "globals": "^17.15.0",
+-    "typescript": "~6.0.3",
+-    "typescript-eslint": "^8.76.0",
+-    "vite": "^8.4.5"
+-  }
+-}
++{"dependencies":{"@fontsource-variable/inter":"^6.0.2","@hookform/resolvers":"^7.1.1","@radix-ui/react-label":"^2.1.23","@radix-ui/react-slot":"^1.5.6","@tanstack/react-query":"^5.109.0","axios":"^1.23.0","class-variance-authority":"^0.7.1","clsx":"^2.1.1","date-fns":"^4.4.0","lucide-react":"^1.97.0","react":"^19.3.1","react-dom":"^19.3.1","react-hook-form":"^7.94.0","react-router-dom":"^7.18.8","sonner":"^2.0.8","tailwind-merge":"^3.7.3","zod":"^4.6.7"},"devDependencies":{"@eslint/js":"^10.0.1","@playwright/test":"^1.66.1","@tailwindcss/vite":"^4.3.5","@testing-library/jest-dom":"^8.0.0","@testing-library/react":"^16.3.3","@testing-library/user-event":"^14.6.15","@types/node":"^26.6.12","@types/react":"^19.3.4","@types/react-dom":"^19.3.0","@vitejs/plugin-react":"^6.3.1","eslint":"^10.17.0","eslint-plugin-react-hooks":"^7.1.1","eslint-plugin-react-refresh":"^0.5.8","globals":"^17.15.0","jsdom":"^31.3.0","tailwindcss":"^4.3.5","typescript":"~6.0.3","typescript-eslint":"^8.79.0","vite":"^8.4.5","vitest":"^5.1.2"},"engines":{"node":">=20"},"name":"qsm-trading-frontend","private":true,"scripts":{"build":"tsc -b && vite build","dev":"vite","lint":"eslint .","preview":"vite preview","test":"vitest run","test:e2e":"playwright test","test:watch":"vitest","typecheck":"tsc -b"},"type":"module","version":"1.0.0"}
+\ No newline at end of file
+diff --git a/frontend/playwright.config.ts b/frontend/playwright.config.ts
+new file mode 100644
+index 0000000..bed0bdf
+--- /dev/null
++++ b/frontend/playwright.config.ts
+@@ -0,0 +1,28 @@
++import { defineConfig, devices } from "@playwright/test";
++
++/**
++ * End-to-end tests run against real frontend + backend servers with a
++ * dedicated test database. Set E2E_ADMIN_NAME / E2E_ADMIN_PASSWORD (and
++ * optionally E2E_ADMIN_2_NAME / E2E_ADMIN_2_PASSWORD) to a provisioned
++ * administrator in that test database. Never point these at production.
++ */
++export default defineConfig({
++  testDir: "./e2e",
++  fullyParallel: false,
++  retries: process.env.CI ? 2 : 0,
++  reporter: "list",
++  use: {
++    baseURL: process.env.E2E_BASE_URL ?? "http://localhost:5173",
++    trace: "on-first-retry",
++    // Optional: point at an existing Chromium instead of the downloaded one.
++    ...(process.env.E2E_CHROMIUM_PATH
++      ? { launchOptions: { executablePath: process.env.E2E_CHROMIUM_PATH } }
++      : {}),
++  },
++  projects: [
++    {
++      name: "chromium",
++      use: { ...devices["Desktop Chrome"] },
++    },
++  ],
++});
+diff --git a/frontend/public/favicon.svg b/frontend/public/favicon.svg
+new file mode 100644
+index 0000000..d08bd68
+--- /dev/null
++++ b/frontend/public/favicon.svg
+@@ -0,0 +1 @@
++<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#174B35"/><path d="M20 44c6 3 14 2 19-4l5 5c1 1 3 1 4 0s1-3 0-4l-5-5c5-7 3-16-4-21-8-5-18-2-23 6s-2 18 4 23z" fill="#DDF3E5"/><circle cx="31" cy="30" r="9" fill="#48A878"/></svg>
+diff --git a/frontend/src/App.tsx b/frontend/src/App.tsx
+index 9ca8e8d..32010aa 100644
+--- a/frontend/src/App.tsx
++++ b/frontend/src/App.tsx
+@@ -1,122 +1,22 @@
+-import { useState } from 'react'
+-import heroImg from './assets/hero.png'
+-import reactLogo from './assets/react.svg'
+-import viteLogo from './assets/vite.svg'
+-import './App.css'
++import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
++import { RouterProvider } from "react-router-dom";
++import { Toaster } from "sonner";
++import { router } from "@/app/router";
+ 
+-function App() {
+-  const [count, setCount] = useState(0)
++const queryClient = new QueryClient({
++  defaultOptions: {
++    queries: {
++      retry: 1,
++      refetchOnWindowFocus: false,
++    },
++  },
++});
+ 
++export default function App() {
+   return (
+-    <>
+-      <section id="center">
+-        <div className="hero">
+-          <img src={heroImg} className="base" width="170" height="179" alt="" />
+-          <img src={reactLogo} className="framework" alt="React logo" />
+-          <img src={viteLogo} className="vite" alt="Vite logo" />
+-        </div>
+-        <div>
+-          <h1>Get started</h1>
+-          <p>
+-            Edit <code>src/App.tsx</code> and save to test <code>HMR</code>
+-          </p>
+-        </div>
+-        <button
+-          type="button"
+-          className="counter"
+-          onClick={() => setCount((count) => count + 1)}
+-        >
+-          Count is {count}
+-        </button>
+-      </section>
+-
+-      <div className="ticks"></div>
+-
+-      <section id="next-steps">
+-        <div id="docs">
+-          <svg className="icon" role="presentation" aria-hidden="true">
+-            <use href="/icons.svg#documentation-icon"></use>
+-          </svg>
+-          <h2>Documentation</h2>
+-          <p>Your questions, answered</p>
+-          <ul>
+-            <li>
+-              <a href="https://vite.dev/" target="_blank">
+-                <img className="logo" src={viteLogo} alt="" />
+-                Explore Vite
+-              </a>
+-            </li>
+-            <li>
+-              <a href="https://react.dev/" target="_blank">
+-                <img className="button-icon" src={reactLogo} alt="" />
+-                Learn more
+-              </a>
+-            </li>
+-          </ul>
+-        </div>
+-        <div id="social">
+-          <svg className="icon" role="presentation" aria-hidden="true">
+-            <use href="/icons.svg#social-icon"></use>
+-          </svg>
+-          <h2>Connect with us</h2>
+-          <p>Join the Vite community</p>
+-          <ul>
+-            <li>
+-              <a href="https://github.com/vitejs/vite" target="_blank">
+-                <svg
+-                  className="button-icon"
+-                  role="presentation"
+-                  aria-hidden="true"
+-                >
+-                  <use href="/icons.svg#github-icon"></use>
+-                </svg>
+-                GitHub
+-              </a>
+-            </li>
+-            <li>
+-              <a href="https://chat.vite.dev/" target="_blank">
+-                <svg
+-                  className="button-icon"
+-                  role="presentation"
+-                  aria-hidden="true"
+-                >
+-                  <use href="/icons.svg#discord-icon"></use>
+-                </svg>
+-                Discord
+-              </a>
+-            </li>
+-            <li>
+-              <a href="https://x.com/vite_js" target="_blank">
+-                <svg
+-                  className="button-icon"
+-                  role="presentation"
+-                  aria-hidden="true"
+-                >
+-                  <use href="/icons.svg#x-icon"></use>
+-                </svg>
+-                X.com
+-              </a>
+-            </li>
+-            <li>
+-              <a href="https://bsky.app/profile/vite.dev" target="_blank">
+-                <svg
+-                  className="button-icon"
+-                  role="presentation"
+-                  aria-hidden="true"
+-                >
+-                  <use href="/icons.svg#bluesky-icon"></use>
+-                </svg>
+-                Bluesky
+-              </a>
+-            </li>
+-          </ul>
+-        </div>
+-      </section>
+-
+-      <div className="ticks"></div>
+-      <section id="spacer"></section>
+-    </>
+-  )
++    <QueryClientProvider client={queryClient}>
++      <RouterProvider router={router} />
++      <Toaster richColors position="top-right" closeButton />
++    </QueryClientProvider>
++  );
+ }
+-
+-export default App
+diff --git a/frontend/src/app/router.tsx b/frontend/src/app/router.tsx
+new file mode 100644
+index 0000000..c525503
+--- /dev/null
++++ b/frontend/src/app/router.tsx
+@@ -0,0 +1,74 @@
++import { lazy, Suspense } from "react";
++import { createBrowserRouter, Navigate } from "react-router-dom";
++import { NotFoundPage } from "@/components/shared/NotFoundPage";
++import { ProtectedRoute } from "@/features/auth/components/ProtectedRoute";
++
++const LoginPage = lazy(() =>
++  import("@/features/auth/pages/LoginPage").then((module) => ({ default: module.LoginPage })),
++);
++const AdminLayout = lazy(() =>
++  import("@/layouts/AdminLayout").then((module) => ({ default: module.AdminLayout })),
++);
++const DashboardPage = lazy(() =>
++  import("@/features/dashboard/pages/DashboardPage").then((module) => ({
++    default: module.DashboardPage,
++  })),
++);
++const ChangePasswordPage = lazy(() =>
++  import("@/features/account/pages/ChangePasswordPage").then((module) => ({
++    default: module.ChangePasswordPage,
++  })),
++);
++
++function PageFallback() {
++  return (
++    <div className="flex min-h-screen items-center justify-center bg-pale" role="status">
++      <span className="text-sm font-medium text-secondary">Loading QSM Trading…</span>
++    </div>
++  );
++}
++
++export const router = createBrowserRouter([
++  { path: "/", element: <Navigate to="/admin/dashboard" replace /> },
++  {
++    path: "/login",
++    element: (
++      <Suspense fallback={<PageFallback />}>
++        <LoginPage />
++      </Suspense>
++    ),
++  },
++  {
++    element: <ProtectedRoute />,
++    children: [
++      {
++        path: "/admin",
++        element: (
++          <Suspense fallback={<PageFallback />}>
++            <AdminLayout />
++          </Suspense>
++        ),
++        children: [
++          { index: true, element: <Navigate to="/admin/dashboard" replace /> },
++          {
++            path: "dashboard",
++            element: (
++              <Suspense fallback={<PageFallback />}>
++                <DashboardPage />
++              </Suspense>
++            ),
++          },
++          {
++            path: "change-password",
++            element: (
++              <Suspense fallback={<PageFallback />}>
++                <ChangePasswordPage />
++              </Suspense>
++            ),
++          },
++        ],
++      },
++    ],
++  },
++  { path: "*", element: <NotFoundPage /> },
++]);
+diff --git a/frontend/src/components/shared/Logo.tsx b/frontend/src/components/shared/Logo.tsx
+new file mode 100644
+index 0000000..629c4c7
+--- /dev/null
++++ b/frontend/src/components/shared/Logo.tsx
+@@ -0,0 +1,38 @@
++import { cn } from "@/lib/utils";
++
++interface LogoProps {
++  variant?: "dark" | "light";
++  compact?: boolean;
++  className?: string;
++}
++
++export function Logo({ variant = "dark", compact = false, className }: LogoProps) {
++  return (
++    <div className={cn("flex items-center gap-3", className)}>
++      <div
++        aria-hidden="true"
++        className={cn(
++          "flex h-10 w-10 shrink-0 items-center justify-center rounded-control text-base font-bold",
++          variant === "light" ? "bg-mint text-forest" : "bg-forest text-mint",
++        )}
++      >
++        Q
++      </div>
++      {!compact && (
++        <div className="leading-tight">
++          <p
++            className={cn(
++              "text-base font-bold tracking-tight",
++              variant === "light" ? "text-white" : "text-forest",
++            )}
++          >
++            QSM Trading
++          </p>
++          <p className={cn("text-xs", variant === "light" ? "text-mint/80" : "text-secondary")}>
++            Inventory &amp; Accounting
++          </p>
++        </div>
++      )}
++    </div>
++  );
++}
+diff --git a/frontend/src/components/shared/NotFoundPage.tsx b/frontend/src/components/shared/NotFoundPage.tsx
+new file mode 100644
+index 0000000..449fdd1
+--- /dev/null
++++ b/frontend/src/components/shared/NotFoundPage.tsx
+@@ -0,0 +1,19 @@
++import { Link } from "react-router-dom";
++import { Button } from "@/components/ui/button";
++
++export function NotFoundPage() {
++  return (
++    <main className="flex min-h-screen items-center justify-center bg-pale px-4">
++      <div className="w-full max-w-sm rounded-card border border-line bg-surface p-8 text-center shadow-card">
++        <p className="text-sm font-semibold uppercase tracking-wider text-primary">404</p>
++        <h1 className="mt-2 text-xl font-bold text-forest">Page not found</h1>
++        <p className="mt-2 text-sm text-secondary">
++          The page you are looking for does not exist in QSM Trading.
++        </p>
++        <Button asChild className="mt-6 w-full">
++          <Link to="/admin/dashboard">Go to Dashboard</Link>
++        </Button>
++      </div>
++    </main>
++  );
++}
+diff --git a/frontend/src/components/shared/StatusBadge.tsx b/frontend/src/components/shared/StatusBadge.tsx
+new file mode 100644
+index 0000000..d1820a4
+--- /dev/null
++++ b/frontend/src/components/shared/StatusBadge.tsx
+@@ -0,0 +1,33 @@
++import type { ReactNode } from "react";
++import { cn } from "@/lib/utils";
++
++export type StatusTone = "success" | "warning" | "danger" | "info" | "neutral";
++
++const toneClasses: Record<StatusTone, string> = {
++  success: "bg-mint text-forest",
++  warning: "bg-warning/15 text-amber-800",
++  danger: "bg-danger/10 text-danger",
++  info: "bg-info/10 text-info",
++  neutral: "bg-pale text-secondary",
++};
++
++interface StatusBadgeProps {
++  tone: StatusTone;
++  children: ReactNode;
++  className?: string;
++}
++
++/** Status is always communicated with a text label, never color alone. */
++export function StatusBadge({ tone, children, className }: StatusBadgeProps) {
++  return (
++    <span
++      className={cn(
++        "inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium",
++        toneClasses[tone],
++        className,
++      )}
++    >
++      {children}
++    </span>
++  );
++}
+diff --git a/frontend/src/components/ui/button.tsx b/frontend/src/components/ui/button.tsx
+new file mode 100644
+index 0000000..a47c39a
+--- /dev/null
++++ b/frontend/src/components/ui/button.tsx
+@@ -0,0 +1,52 @@
++import { Slot } from "@radix-ui/react-slot";
++import { cva, type VariantProps } from "class-variance-authority";
++import * as React from "react";
++import { cn } from "@/lib/utils";
++
++const buttonVariants = cva(
++  "inline-flex items-center justify-center gap-2 whitespace-nowrap rounded-control text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50 focus-visible:ring-offset-2 disabled:pointer-events-none disabled:opacity-50 [&_svg]:size-4 [&_svg]:shrink-0",
++  {
++    variants: {
++      variant: {
++        primary: "bg-primary text-primary-foreground shadow-sm hover:bg-primary-hover",
++        secondary:
++          "border border-line bg-surface text-forest shadow-sm hover:bg-mint/60",
++        ghost: "text-ink hover:bg-mint/70 hover:text-forest",
++        destructive: "bg-danger text-white shadow-sm hover:bg-danger/90",
++      },
++      size: {
++        default: "h-10 px-4 py-2",
++        sm: "h-9 px-3",
++        lg: "h-11 px-6",
++        icon: "h-10 w-10",
++      },
++    },
++    defaultVariants: {
++      variant: "primary",
++      size: "default",
++    },
++  },
++);
++
++export interface ButtonProps
++  extends React.ButtonHTMLAttributes<HTMLButtonElement>,
++    VariantProps<typeof buttonVariants> {
++  asChild?: boolean;
++}
++
++const Button = React.forwardRef<HTMLButtonElement, ButtonProps>(
++  ({ className, variant, size, asChild = false, type, ...props }, ref) => {
++    const Comp = asChild ? Slot : "button";
++    return (
++      <Comp
++        ref={ref}
++        type={asChild ? undefined : (type ?? "button")}
++        className={cn(buttonVariants({ variant, size }), className)}
++        {...props}
++      />
++    );
++  },
++);
++Button.displayName = "Button";
++
++export { Button };
+diff --git a/frontend/src/components/ui/card.tsx b/frontend/src/components/ui/card.tsx
+new file mode 100644
+index 0000000..7d17315
+--- /dev/null
++++ b/frontend/src/components/ui/card.tsx
+@@ -0,0 +1,47 @@
++import * as React from "react";
++import { cn } from "@/lib/utils";
++
++const Card = React.forwardRef<HTMLDivElement, React.HTMLAttributes<HTMLDivElement>>(
++  ({ className, ...props }, ref) => (
++    <div
++      ref={ref}
++      className={cn("rounded-card border border-line bg-surface text-ink shadow-card", className)}
++      {...props}
++    />
++  ),
++);
++Card.displayName = "Card";
++
++const CardHeader = React.forwardRef<HTMLDivElement, React.HTMLAttributes<HTMLDivElement>>(
++  ({ className, ...props }, ref) => (
++    <div ref={ref} className={cn("flex flex-col space-y-1.5 p-6", className)} {...props} />
++  ),
++);
++CardHeader.displayName = "CardHeader";
++
++const CardTitle = React.forwardRef<HTMLDivElement, React.HTMLAttributes<HTMLDivElement>>(
++  ({ className, ...props }, ref) => (
++    <div
++      ref={ref}
++      className={cn("text-lg font-semibold leading-none tracking-tight text-forest", className)}
++      {...props}
++    />
++  ),
++);
++CardTitle.displayName = "CardTitle";
++
++const CardDescription = React.forwardRef<HTMLDivElement, React.HTMLAttributes<HTMLDivElement>>(
++  ({ className, ...props }, ref) => (
++    <div ref={ref} className={cn("text-sm text-secondary", className)} {...props} />
++  ),
++);
++CardDescription.displayName = "CardDescription";
++
++const CardContent = React.forwardRef<HTMLDivElement, React.HTMLAttributes<HTMLDivElement>>(
++  ({ className, ...props }, ref) => (
++    <div ref={ref} className={cn("p-6 pt-0", className)} {...props} />
++  ),
++);
++CardContent.displayName = "CardContent";
++
++export { Card, CardContent, CardDescription, CardHeader, CardTitle };
+diff --git a/frontend/src/components/ui/input.tsx b/frontend/src/components/ui/input.tsx
+new file mode 100644
+index 0000000..1a0399e
+--- /dev/null
++++ b/frontend/src/components/ui/input.tsx
+@@ -0,0 +1,19 @@
++import * as React from "react";
++import { cn } from "@/lib/utils";
++
++const Input = React.forwardRef<HTMLInputElement, React.InputHTMLAttributes<HTMLInputElement>>(
++  ({ className, type, ...props }, ref) => (
++    <input
++      ref={ref}
++      type={type}
++      className={cn(
++        "flex h-11 w-full rounded-control border border-line bg-surface px-3.5 py-2 text-sm text-ink shadow-sm transition-colors placeholder:text-secondary/70 focus-visible:border-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/30 disabled:cursor-not-allowed disabled:opacity-50 aria-[invalid=true]:border-danger aria-[invalid=true]:ring-danger/20",
++        className,
++      )}
++      {...props}
++    />
++  ),
++);
++Input.displayName = "Input";
++
++export { Input };
+diff --git a/frontend/src/components/ui/label.tsx b/frontend/src/components/ui/label.tsx
+new file mode 100644
+index 0000000..f7e2a66
+--- /dev/null
++++ b/frontend/src/components/ui/label.tsx
+@@ -0,0 +1,18 @@
++import * as LabelPrimitive from "@radix-ui/react-label";
++import { cva, type VariantProps } from "class-variance-authority";
++import * as React from "react";
++import { cn } from "@/lib/utils";
++
++const labelVariants = cva(
++  "text-sm font-medium leading-none text-ink peer-disabled:cursor-not-allowed peer-disabled:opacity-70",
++);
++
++const Label = React.forwardRef<
++  React.ElementRef<typeof LabelPrimitive.Root>,
++  React.ComponentPropsWithoutRef<typeof LabelPrimitive.Root> & VariantProps<typeof labelVariants>
++>(({ className, ...props }, ref) => (
++  <LabelPrimitive.Root ref={ref} className={cn(labelVariants(), className)} {...props} />
++));
++Label.displayName = LabelPrimitive.Root.displayName;
++
++export { Label };
+diff --git a/frontend/src/features/account/pages/ChangePasswordPage.tsx b/frontend/src/features/account/pages/ChangePasswordPage.tsx
+new file mode 100644
+index 0000000..9b74ba2
+--- /dev/null
++++ b/frontend/src/features/account/pages/ChangePasswordPage.tsx
+@@ -0,0 +1,129 @@
++import { zodResolver } from "@hookform/resolvers/zod";
++import { useQueryClient } from "@tanstack/react-query";
++import { AlertCircle, Loader2 } from "lucide-react";
++import { useEffect, useState } from "react";
++import { useForm } from "react-hook-form";
++import { useNavigate } from "react-router-dom";
++import { toast } from "sonner";
++import { Button } from "@/components/ui/button";
++import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
++import { Input } from "@/components/ui/input";
++import { Label } from "@/components/ui/label";
++import { AUTH_QUERY_KEY } from "@/features/auth/hooks/useAuth";
++import {
++  changePasswordSchema,
++  type ChangePasswordFormValues,
++} from "@/features/auth/schemas/auth.schemas";
++import { authService } from "@/features/auth/services/authService";
++import { ApiError } from "@/lib/api";
++
++export function ChangePasswordPage() {
++  const navigate = useNavigate();
++  const queryClient = useQueryClient();
++  const [serverError, setServerError] = useState<string | null>(null);
++
++  const {
++    register,
++    handleSubmit,
++    formState: { errors, isSubmitting },
++  } = useForm<ChangePasswordFormValues>({
++    resolver: zodResolver(changePasswordSchema),
++    defaultValues: { currentPassword: "", newPassword: "", confirmPassword: "" },
++  });
++
++  useEffect(() => {
++    document.title = "Change Password · QSM Trading";
++  }, []);
++
++  async function onSubmit(values: ChangePasswordFormValues) {
++    setServerError(null);
++    try {
++      await authService.changePassword(values.currentPassword, values.newPassword);
++      queryClient.setQueryData(AUTH_QUERY_KEY, null);
++      toast.success("Password changed. Please sign in with your new password.");
++      navigate("/login", { replace: true });
++    } catch (error) {
++      setServerError(
++        error instanceof ApiError ? error.message : "Password change failed. Please try again.",
++      );
++    }
++  }
++
++  const fields = [
++    {
++      name: "currentPassword" as const,
++      label: "Current Password",
++      autoComplete: "current-password",
++    },
++    { name: "newPassword" as const, label: "New Password", autoComplete: "new-password" },
++    {
++      name: "confirmPassword" as const,
++      label: "Confirm New Password",
++      autoComplete: "new-password",
++    },
++  ];
++
++  return (
++    <div className="mx-auto max-w-xl space-y-6">
++      <div>
++        <h2 className="text-2xl font-bold tracking-tight text-forest">Change Password</h2>
++        <p className="mt-1 text-sm text-secondary">
++          Use at least 12 characters with uppercase, lowercase, a number and a symbol.
++          Changing your password signs you out everywhere.
++        </p>
++      </div>
++
++      <Card>
++        <CardHeader>
++          <CardTitle className="text-base">Administrator password</CardTitle>
++          <CardDescription>Your current password is required to confirm this change.</CardDescription>
++        </CardHeader>
++        <CardContent>
++          {serverError && (
++            <div
++              role="alert"
++              className="mb-5 flex items-start gap-2.5 rounded-control border border-danger/25 bg-danger/5 px-3.5 py-3 text-sm text-danger"
++            >
++              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
++              <span>{serverError}</span>
++            </div>
++          )}
++
++          <form className="space-y-5" onSubmit={handleSubmit(onSubmit)} noValidate>
++            {fields.map((field) => (
++              <div key={field.name} className="space-y-2">
++                <Label htmlFor={field.name}>
++                  {field.label} <span className="text-danger">*</span>
++                </Label>
++                <Input
++                  id={field.name}
++                  type="password"
++                  autoComplete={field.autoComplete}
++                  aria-invalid={Boolean(errors[field.name])}
++                  aria-describedby={errors[field.name] ? `${field.name}-error` : undefined}
++                  {...register(field.name)}
++                />
++                {errors[field.name] && (
++                  <p id={`${field.name}-error`} className="text-sm text-danger">
++                    {errors[field.name]?.message}
++                  </p>
++                )}
++              </div>
++            ))}
++
++            <Button type="submit" className="w-full sm:w-auto" disabled={isSubmitting}>
++              {isSubmitting ? (
++                <>
++                  <Loader2 className="animate-spin" aria-hidden="true" />
++                  Changing password…
++                </>
++              ) : (
++                "Change Password"
++              )}
++            </Button>
++          </form>
++        </CardContent>
++      </Card>
++    </div>
++  );
++}
+diff --git a/frontend/src/features/auth/components/ProtectedRoute.test.tsx b/frontend/src/features/auth/components/ProtectedRoute.test.tsx
+new file mode 100644
+index 0000000..f36f382
+--- /dev/null
++++ b/frontend/src/features/auth/components/ProtectedRoute.test.tsx
+@@ -0,0 +1,65 @@
++import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
++import { render, screen } from "@testing-library/react";
++import { MemoryRouter, Route, Routes } from "react-router-dom";
++import { authService } from "../services/authService";
++import { ProtectedRoute } from "./ProtectedRoute";
++
++vi.mock("../services/authService", () => ({
++  authService: {
++    login: vi.fn(),
++    me: vi.fn(),
++    logout: vi.fn(),
++    changePassword: vi.fn(),
++  },
++}));
++
++const mockedAuthService = vi.mocked(authService);
++
++function renderProtected() {
++  const queryClient = new QueryClient({
++    defaultOptions: { queries: { retry: false } },
++  });
++  return render(
++    <QueryClientProvider client={queryClient}>
++      <MemoryRouter initialEntries={["/admin/dashboard"]}>
++        <Routes>
++          <Route path="/login" element={<p>Login page</p>} />
++          <Route element={<ProtectedRoute />}>
++            <Route path="/admin/dashboard" element={<p>Protected dashboard</p>} />
++          </Route>
++        </Routes>
++      </MemoryRouter>
++    </QueryClientProvider>,
++  );
++}
++
++beforeEach(() => {
++  vi.clearAllMocks();
++});
++
++describe("ProtectedRoute", () => {
++  it("redirects unauthenticated visitors to login", async () => {
++    mockedAuthService.me.mockResolvedValue(null);
++    renderProtected();
++    expect(await screen.findByText("Login page")).toBeInTheDocument();
++    expect(screen.queryByText("Protected dashboard")).not.toBeInTheDocument();
++  });
++
++  it("renders protected content for an authenticated admin", async () => {
++    mockedAuthService.me.mockResolvedValue({
++      id: "admin-1",
++      adminName: "QSM Admin One",
++      role: "SUPER_ADMIN",
++      lastLoginAt: null,
++    });
++    renderProtected();
++    expect(await screen.findByText("Protected dashboard")).toBeInTheDocument();
++  });
++
++  it("shows a retry state when the session cannot be verified", async () => {
++    mockedAuthService.me.mockRejectedValue(new Error("network down"));
++    renderProtected();
++    expect(await screen.findByRole("heading", { name: /cannot reach/i })).toBeInTheDocument();
++    expect(screen.getByRole("button", { name: /try again/i })).toBeInTheDocument();
++  });
++});
+diff --git a/frontend/src/features/auth/components/ProtectedRoute.tsx b/frontend/src/features/auth/components/ProtectedRoute.tsx
+new file mode 100644
+index 0000000..378f277
+--- /dev/null
++++ b/frontend/src/features/auth/components/ProtectedRoute.tsx
+@@ -0,0 +1,43 @@
++import { Loader2, ServerCrash } from "lucide-react";
++import { Navigate, Outlet, useLocation } from "react-router-dom";
++import { Button } from "@/components/ui/button";
++import { useAuth } from "../hooks/useAuth";
++
++export function ProtectedRoute() {
++  const location = useLocation();
++  const { data: admin, isPending, isError, refetch } = useAuth();
++
++  if (isPending) {
++    return (
++      <div className="flex min-h-screen items-center justify-center bg-pale">
++        <div className="flex items-center gap-3 text-secondary" role="status">
++          <Loader2 className="h-5 w-5 animate-spin text-primary" aria-hidden="true" />
++          <span className="text-sm font-medium">Checking your session…</span>
++        </div>
++      </div>
++    );
++  }
++
++  if (isError) {
++    return (
++      <div className="flex min-h-screen items-center justify-center bg-pale px-4">
++        <div className="w-full max-w-sm rounded-card border border-line bg-surface p-8 text-center shadow-card">
++          <ServerCrash className="mx-auto h-8 w-8 text-danger" aria-hidden="true" />
++          <h1 className="mt-4 text-lg font-semibold text-forest">Cannot reach the server</h1>
++          <p className="mt-2 text-sm text-secondary">
++            Your session could not be verified. Check your connection and try again.
++          </p>
++          <Button className="mt-6 w-full" onClick={() => void refetch()}>
++            Try again
++          </Button>
++        </div>
++      </div>
++    );
++  }
++
++  if (!admin) {
++    return <Navigate to="/login" replace state={{ from: location.pathname }} />;
++  }
++
++  return <Outlet />;
++}
+diff --git a/frontend/src/features/auth/hooks/useAuth.ts b/frontend/src/features/auth/hooks/useAuth.ts
+new file mode 100644
+index 0000000..3625b41
+--- /dev/null
++++ b/frontend/src/features/auth/hooks/useAuth.ts
+@@ -0,0 +1,17 @@
++import { useQuery } from "@tanstack/react-query";
++import { authService } from "../services/authService";
++
++export const AUTH_QUERY_KEY = ["auth", "me"] as const;
++
++/**
++ * Server authentication state. The backend session cookie is the source of
++ * truth; this only mirrors /auth/me for routing and display.
++ */
++export function useAuth() {
++  return useQuery({
++    queryKey: AUTH_QUERY_KEY,
++    queryFn: authService.me,
++    retry: false,
++    staleTime: 60_000,
++  });
++}
+diff --git a/frontend/src/features/auth/pages/LoginPage.test.tsx b/frontend/src/features/auth/pages/LoginPage.test.tsx
+new file mode 100644
+index 0000000..67487c2
+--- /dev/null
++++ b/frontend/src/features/auth/pages/LoginPage.test.tsx
+@@ -0,0 +1,127 @@
++import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
++import { render, screen, waitFor } from "@testing-library/react";
++import userEvent from "@testing-library/user-event";
++import { MemoryRouter, Route, Routes } from "react-router-dom";
++import { ApiError } from "@/lib/api";
++import { authService } from "../services/authService";
++import { LoginPage } from "./LoginPage";
++
++vi.mock("../services/authService", () => ({
++  authService: {
++    login: vi.fn(),
++    me: vi.fn(),
++    logout: vi.fn(),
++    changePassword: vi.fn(),
++  },
++}));
++
++const mockedAuthService = vi.mocked(authService);
++
++function renderLogin() {
++  const queryClient = new QueryClient({
++    defaultOptions: { queries: { retry: false } },
++  });
++  return render(
++    <QueryClientProvider client={queryClient}>
++      <MemoryRouter initialEntries={["/login"]}>
++        <Routes>
++          <Route path="/login" element={<LoginPage />} />
++          <Route path="/admin/dashboard" element={<p>Dashboard reached</p>} />
++        </Routes>
++      </MemoryRouter>
++    </QueryClientProvider>,
++  );
++}
++
++beforeEach(() => {
++  vi.clearAllMocks();
++  mockedAuthService.me.mockResolvedValue(null);
++});
++
++describe("LoginPage", () => {
++  it("renders the QSM Trading sign-in form without registration links", async () => {
++    renderLogin();
++    expect(await screen.findByRole("heading", { name: /welcome back/i })).toBeInTheDocument();
++    expect(screen.getByLabelText(/admin name/i)).toBeInTheDocument();
++    expect(screen.getByLabelText(/^password/i)).toBeInTheDocument();
++    expect(screen.getByRole("button", { name: /sign in/i })).toBeInTheDocument();
++    expect(screen.queryByRole("link", { name: /sign up|register/i })).not.toBeInTheDocument();
++  });
++
++  it("shows required-field validation", async () => {
++    const user = userEvent.setup();
++    renderLogin();
++    await user.click(await screen.findByRole("button", { name: /sign in/i }));
++    expect(await screen.findByText(/admin name must be at least 3/i)).toBeInTheDocument();
++    expect(screen.getByText(/password is required/i)).toBeInTheDocument();
++    expect(mockedAuthService.login).not.toHaveBeenCalled();
++  });
++
++  it("toggles password visibility", async () => {
++    const user = userEvent.setup();
++    renderLogin();
++    const password = await screen.findByLabelText(/^password/i);
++    expect(password).toHaveAttribute("type", "password");
++    await user.click(screen.getByRole("button", { name: /show password/i }));
++    expect(password).toHaveAttribute("type", "text");
++    await user.click(screen.getByRole("button", { name: /hide password/i }));
++    expect(password).toHaveAttribute("type", "password");
++  });
++
++  it("signs in and redirects to the dashboard", async () => {
++    const user = userEvent.setup();
++    mockedAuthService.login.mockResolvedValue({
++      id: "admin-1",
++      adminName: "QSM Admin One",
++      role: "SUPER_ADMIN",
++      lastLoginAt: null,
++    });
++    renderLogin();
++
++    await user.type(await screen.findByLabelText(/admin name/i), "QSM Admin One");
++    await user.type(screen.getByLabelText(/^password/i), "Str0ng!PasswordOne");
++    await user.click(screen.getByRole("button", { name: /sign in/i }));
++
++    expect(await screen.findByText("Dashboard reached")).toBeInTheDocument();
++    expect(mockedAuthService.login).toHaveBeenCalledWith("QSM Admin One", "Str0ng!PasswordOne");
++  });
++
++  it("shows the generic server error on failed login", async () => {
++    const user = userEvent.setup();
++    mockedAuthService.login.mockRejectedValue(
++      new ApiError(401, "INVALID_CREDENTIALS", "Invalid admin name or password"),
++    );
++    renderLogin();
++
++    await user.type(await screen.findByLabelText(/admin name/i), "QSM Admin One");
++    await user.type(screen.getByLabelText(/^password/i), "Wrong!Password1");
++    await user.click(screen.getByRole("button", { name: /sign in/i }));
++
++    expect(await screen.findByRole("alert")).toHaveTextContent("Invalid admin name or password");
++  });
++
++  it("shows a network error message when the server is unreachable", async () => {
++    const user = userEvent.setup();
++    mockedAuthService.login.mockRejectedValue(
++      new ApiError(0, "NETWORK_ERROR", "Cannot reach the QSM Trading server."),
++    );
++    renderLogin();
++
++    await user.type(await screen.findByLabelText(/admin name/i), "QSM Admin One");
++    await user.type(screen.getByLabelText(/^password/i), "Str0ng!PasswordOne");
++    await user.click(screen.getByRole("button", { name: /sign in/i }));
++
++    expect(await screen.findByRole("alert")).toHaveTextContent(/cannot reach/i);
++  });
++
++  it("redirects an already authenticated admin away from login", async () => {
++    mockedAuthService.me.mockResolvedValue({
++      id: "admin-1",
++      adminName: "QSM Admin One",
++      role: "SUPER_ADMIN",
++      lastLoginAt: null,
++    });
++    renderLogin();
++    await waitFor(() => expect(screen.getByText("Dashboard reached")).toBeInTheDocument());
++  });
++});
+diff --git a/frontend/src/features/auth/pages/LoginPage.tsx b/frontend/src/features/auth/pages/LoginPage.tsx
+new file mode 100644
+index 0000000..2ca0d9a
+--- /dev/null
++++ b/frontend/src/features/auth/pages/LoginPage.tsx
+@@ -0,0 +1,196 @@
++import { zodResolver } from "@hookform/resolvers/zod";
++import { useQueryClient } from "@tanstack/react-query";
++import { AlertCircle, Eye, EyeOff, Loader2, Lock, ShieldCheck, User } from "lucide-react";
++import { useEffect, useState } from "react";
++import { useForm } from "react-hook-form";
++import { Navigate, useLocation, useNavigate } from "react-router-dom";
++import { Logo } from "@/components/shared/Logo";
++import { Button } from "@/components/ui/button";
++import { Input } from "@/components/ui/input";
++import { Label } from "@/components/ui/label";
++import { ApiError } from "@/lib/api";
++import { AUTH_QUERY_KEY, useAuth } from "../hooks/useAuth";
++import { loginSchema, type LoginFormValues } from "../schemas/auth.schemas";
++import { authService } from "../services/authService";
++
++export function LoginPage() {
++  const navigate = useNavigate();
++  const location = useLocation();
++  const queryClient = useQueryClient();
++  const { data: admin, isPending: checkingSession } = useAuth();
++  const [showPassword, setShowPassword] = useState(false);
++  const [serverError, setServerError] = useState<string | null>(null);
++
++  const {
++    register,
++    handleSubmit,
++    formState: { errors, isSubmitting },
++  } = useForm<LoginFormValues>({
++    resolver: zodResolver(loginSchema),
++    defaultValues: { adminName: "", password: "" },
++  });
++
++  const from = (location.state as { from?: string } | null)?.from;
++
++  useEffect(() => {
++    document.title = "Sign in · QSM Trading";
++  }, []);
++
++  if (!checkingSession && admin) {
++    return <Navigate to="/admin/dashboard" replace />;
++  }
++
++  async function onSubmit(values: LoginFormValues) {
++    setServerError(null);
++    try {
++      const signedInAdmin = await authService.login(values.adminName, values.password);
++      queryClient.setQueryData(AUTH_QUERY_KEY, signedInAdmin);
++      const destination =
++        from && from.startsWith("/admin") ? from : "/admin/dashboard";
++      navigate(destination, { replace: true });
++    } catch (error) {
++      setServerError(
++        error instanceof ApiError
++          ? error.message
++          : "Sign in failed. Please try again.",
++      );
++    }
++  }
++
++  return (
++    <main className="grid min-h-screen bg-pale lg:grid-cols-[1.05fr_1fr]">
++      <section className="relative hidden overflow-hidden bg-forest lg:flex lg:flex-col lg:justify-between lg:p-12">
++        <Logo variant="light" />
++        <div className="max-w-md">
++          <h1 className="text-4xl font-bold leading-tight tracking-tight text-white">
++            Inventory, purchasing, sales and accounts — in one place.
++          </h1>
++          <p className="mt-4 text-base leading-relaxed text-mint/85">
++            QSM Trading keeps yard and warehouse stock, shipping costs, customer
++            balances and profit reporting organized for your business.
++          </p>
++          <div className="mt-8 flex items-center gap-2 text-sm text-mint/85">
++            <ShieldCheck className="h-4 w-4 text-primary" aria-hidden="true" />
++            Administrator access only
++          </div>
++        </div>
++        <p className="text-xs text-mint/60">QSM Trading Inventory &amp; Accounting System</p>
++        <div
++          aria-hidden="true"
++          className="pointer-events-none absolute -right-32 -top-32 h-96 w-96 rounded-full bg-primary/20 blur-3xl"
++        />
++        <div
++          aria-hidden="true"
++          className="pointer-events-none absolute -bottom-40 -left-24 h-96 w-96 rounded-full bg-mint/10 blur-3xl"
++        />
++      </section>
++
++      <section className="flex items-center justify-center px-4 py-10 sm:px-8">
++        <div className="w-full max-w-md">
++          <div className="mb-8 lg:hidden">
++            <Logo />
++          </div>
++
++          <div className="rounded-card border border-line bg-surface p-6 shadow-card sm:p-8">
++            <h2 className="text-2xl font-bold tracking-tight text-forest">Welcome back</h2>
++            <p className="mt-2 text-sm text-secondary">
++              Sign in with your administrator name and password.
++            </p>
++
++            {serverError && (
++              <div
++                role="alert"
++                className="mt-5 flex items-start gap-2.5 rounded-control border border-danger/25 bg-danger/5 px-3.5 py-3 text-sm text-danger"
++              >
++                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
++                <span>{serverError}</span>
++              </div>
++            )}
++
++            <form className="mt-6 space-y-5" onSubmit={handleSubmit(onSubmit)} noValidate>
++              <div className="space-y-2">
++                <Label htmlFor="adminName">
++                  Admin Name <span className="text-danger">*</span>
++                </Label>
++                <div className="relative">
++                  <User
++                    className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-secondary"
++                    aria-hidden="true"
++                  />
++                  <Input
++                    id="adminName"
++                    autoComplete="username"
++                    placeholder="Enter your admin name"
++                    className="pl-10"
++                    aria-invalid={Boolean(errors.adminName)}
++                    aria-describedby={errors.adminName ? "adminName-error" : undefined}
++                    {...register("adminName")}
++                  />
++                </div>
++                {errors.adminName && (
++                  <p id="adminName-error" className="text-sm text-danger">
++                    {errors.adminName.message}
++                  </p>
++                )}
++              </div>
++
++              <div className="space-y-2">
++                <Label htmlFor="password">
++                  Password <span className="text-danger">*</span>
++                </Label>
++                <div className="relative">
++                  <Lock
++                    className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-secondary"
++                    aria-hidden="true"
++                  />
++                  <Input
++                    id="password"
++                    type={showPassword ? "text" : "password"}
++                    autoComplete="current-password"
++                    placeholder="Enter your password"
++                    className="pl-10 pr-11"
++                    aria-invalid={Boolean(errors.password)}
++                    aria-describedby={errors.password ? "password-error" : undefined}
++                    {...register("password")}
++                  />
++                  <button
++                    type="button"
++                    onClick={() => setShowPassword((value) => !value)}
++                    aria-label={showPassword ? "Hide password" : "Show password"}
++                    className="absolute right-2 top-1/2 flex h-8 w-8 -translate-y-1/2 items-center justify-center rounded-md text-secondary transition-colors hover:bg-mint/70 hover:text-forest focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50"
++                  >
++                    {showPassword ? (
++                      <EyeOff className="h-4 w-4" aria-hidden="true" />
++                    ) : (
++                      <Eye className="h-4 w-4" aria-hidden="true" />
++                    )}
++                  </button>
++                </div>
++                {errors.password && (
++                  <p id="password-error" className="text-sm text-danger">
++                    {errors.password.message}
++                  </p>
++                )}
++              </div>
++
++              <Button type="submit" size="lg" className="w-full" disabled={isSubmitting}>
++                {isSubmitting ? (
++                  <>
++                    <Loader2 className="animate-spin" aria-hidden="true" />
++                    Signing in…
++                  </>
++                ) : (
++                  "Sign In"
++                )}
++              </Button>
++            </form>
++          </div>
++
++          <p className="mt-6 text-center text-xs text-secondary">
++            Access is restricted to authorized QSM Trading administrators.
++          </p>
++        </div>
++      </section>
++    </main>
++  );
++}
+diff --git a/frontend/src/features/auth/schemas/auth.schemas.ts b/frontend/src/features/auth/schemas/auth.schemas.ts
+new file mode 100644
+index 0000000..c66da07
+--- /dev/null
++++ b/frontend/src/features/auth/schemas/auth.schemas.ts
+@@ -0,0 +1,36 @@
++import { z } from "zod";
++
++export const loginSchema = z.object({
++  adminName: z
++    .string()
++    .trim()
++    .min(3, "Admin name must be at least 3 characters")
++    .max(40, "Admin name must be at most 40 characters"),
++  password: z.string().min(1, "Password is required").max(128),
++});
++
++export type LoginFormValues = z.infer<typeof loginSchema>;
++
++export const changePasswordSchema = z
++  .object({
++    currentPassword: z.string().min(1, "Current password is required").max(128),
++    newPassword: z
++      .string()
++      .min(12, "Password must be at least 12 characters")
++      .max(128, "Password must be at most 128 characters")
++      .regex(/[a-z]/, "Password must contain a lowercase letter")
++      .regex(/[A-Z]/, "Password must contain an uppercase letter")
++      .regex(/[0-9]/, "Password must contain a number")
++      .regex(/[^A-Za-z0-9]/, "Password must contain a symbol"),
++    confirmPassword: z.string().min(1, "Please confirm the new password"),
++  })
++  .refine((value) => value.newPassword === value.confirmPassword, {
++    message: "Passwords do not match",
++    path: ["confirmPassword"],
++  })
++  .refine((value) => value.currentPassword !== value.newPassword, {
++    message: "New password must be different from the current password",
++    path: ["newPassword"],
++  });
++
++export type ChangePasswordFormValues = z.infer<typeof changePasswordSchema>;
+diff --git a/frontend/src/features/auth/services/authService.ts b/frontend/src/features/auth/services/authService.ts
+new file mode 100644
+index 0000000..4edf257
+--- /dev/null
++++ b/frontend/src/features/auth/services/authService.ts
+@@ -0,0 +1,41 @@
++import { ApiError, api, resetCsrfToken } from "@/lib/api";
++import type { Admin } from "../types/auth.types";
++
++interface AdminResponse {
++  data: { admin: Admin };
++}
++
++export const authService = {
++  async login(adminName: string, password: string): Promise<Admin> {
++    const response = await api.post<AdminResponse>("/auth/login", { adminName, password });
++    resetCsrfToken();
++    return response.data.data.admin;
++  },
++
++  /** Returns the signed-in admin, or null when there is no valid session. */
++  async me(): Promise<Admin | null> {
++    try {
++      const response = await api.get<AdminResponse>("/auth/me");
++      return response.data.data.admin;
++    } catch (error) {
++      if (error instanceof ApiError && error.status === 401) return null;
++      throw error;
++    }
++  },
++
++  async logout(): Promise<void> {
++    try {
++      await api.post("/auth/logout");
++    } finally {
++      resetCsrfToken();
++    }
++  },
++
++  async changePassword(currentPassword: string, newPassword: string): Promise<void> {
++    try {
++      await api.post("/auth/change-password", { currentPassword, newPassword });
++    } finally {
++      resetCsrfToken();
++    }
++  },
++};
+diff --git a/frontend/src/features/auth/types/auth.types.ts b/frontend/src/features/auth/types/auth.types.ts
+new file mode 100644
+index 0000000..d261284
+--- /dev/null
++++ b/frontend/src/features/auth/types/auth.types.ts
+@@ -0,0 +1,6 @@
++export interface Admin {
++  id: string;
++  adminName: string;
++  role: "SUPER_ADMIN";
++  lastLoginAt: string | null;
++}
+diff --git a/frontend/src/features/dashboard/pages/DashboardPage.tsx b/frontend/src/features/dashboard/pages/DashboardPage.tsx
+new file mode 100644
+index 0000000..8fa4564
+--- /dev/null
++++ b/frontend/src/features/dashboard/pages/DashboardPage.tsx
+@@ -0,0 +1,92 @@
++import { format } from "date-fns";
++import { Boxes, Calculator, ShieldCheck, Truck } from "lucide-react";
++import { useEffect } from "react";
++import { StatusBadge } from "@/components/shared/StatusBadge";
++import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
++import { useAuth } from "@/features/auth/hooks/useAuth";
++
++const FOUNDATION_CARDS = [
++  {
++    icon: ShieldCheck,
++    title: "Administrator Access",
++    description: "Secure sign-in is active for the two QSM Trading administrators.",
++    badge: { tone: "success" as const, label: "Active" },
++  },
++  {
++    icon: Boxes,
++    title: "Inventory",
++    description: "Products, yard and warehouse stock will be managed here.",
++    badge: { tone: "neutral" as const, label: "Coming next" },
++  },
++  {
++    icon: Truck,
++    title: "Purchasing & Shipping",
++    description: "Purchase records, transportation and landed costs will live here.",
++    badge: { tone: "neutral" as const, label: "Coming next" },
++  },
++  {
++    icon: Calculator,
++    title: "Accounting & Reports",
++    description: "Sales, payments, expenses and profit reporting will live here.",
++    badge: { tone: "neutral" as const, label: "Coming next" },
++  },
++];
++
++export function DashboardPage() {
++  const { data: admin } = useAuth();
++
++  useEffect(() => {
++    document.title = "Dashboard · QSM Trading";
++  }, []);
++
++  return (
++    <div className="space-y-6">
++      <div>
++        <h2 className="text-2xl font-bold tracking-tight text-forest">
++          Welcome{admin ? `, ${admin.adminName}` : ""}
++        </h2>
++        <p className="mt-1 text-sm text-secondary">
++          {format(new Date(), "EEEE, d MMMM yyyy")} · QSM Trading Inventory &amp; Accounting
++          System
++        </p>
++      </div>
++
++      <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
++        {FOUNDATION_CARDS.map((card) => (
++          <Card key={card.title} className="transition-shadow hover:shadow-md">
++            <CardHeader className="pb-3">
++              <div className="flex items-start justify-between gap-3">
++                <div className="flex h-10 w-10 items-center justify-center rounded-control bg-mint text-forest">
++                  <card.icon className="h-5 w-5" aria-hidden="true" />
++                </div>
++                <StatusBadge tone={card.badge.tone}>{card.badge.label}</StatusBadge>
++              </div>
++              <CardTitle className="pt-2 text-base">{card.title}</CardTitle>
++            </CardHeader>
++            <CardContent>
++              <p className="text-sm leading-relaxed text-secondary">{card.description}</p>
++            </CardContent>
++          </Card>
++        ))}
++      </div>
++
++      <Card>
++        <CardHeader>
++          <CardTitle className="text-base">System foundation is ready</CardTitle>
++        </CardHeader>
++        <CardContent>
++          <p className="max-w-3xl text-sm leading-relaxed text-secondary">
++            The production foundation and administrator authentication are in place.
++            Inventory, purchasing, sales, shipping and accounting modules will be added
++            step by step on this same design system, without changing how you sign in.
++          </p>
++          {admin?.lastLoginAt && (
++            <p className="mt-3 text-xs text-secondary">
++              Last sign-in: {format(new Date(admin.lastLoginAt), "d MMM yyyy, h:mm a")}
++            </p>
++          )}
++        </CardContent>
++      </Card>
++    </div>
++  );
++}
+diff --git a/frontend/src/index.css b/frontend/src/index.css
+deleted file mode 100644
+index 5fb3313..0000000
+--- a/frontend/src/index.css
++++ /dev/null
+@@ -1,111 +0,0 @@
+-:root {
+-  --text: #6b6375;
+-  --text-h: #08060d;
+-  --bg: #fff;
+-  --border: #e5e4e7;
+-  --code-bg: #f4f3ec;
+-  --accent: #aa3bff;
+-  --accent-bg: rgba(170, 59, 255, 0.1);
+-  --accent-border: rgba(170, 59, 255, 0.5);
+-  --social-bg: rgba(244, 243, 236, 0.5);
+-  --shadow:
+-    rgba(0, 0, 0, 0.1) 0 10px 15px -3px, rgba(0, 0, 0, 0.05) 0 4px 6px -2px;
+-
+-  --sans: system-ui, 'Segoe UI', Roboto, sans-serif;
+-  --heading: system-ui, 'Segoe UI', Roboto, sans-serif;
+-  --mono: ui-monospace, Consolas, monospace;
+-
+-  font: 18px/145% var(--sans);
+-  letter-spacing: 0.18px;
+-  color-scheme: light dark;
+-  color: var(--text);
+-  background: var(--bg);
+-  font-synthesis: none;
+-  text-rendering: optimizeLegibility;
+-  -webkit-font-smoothing: antialiased;
+-  -moz-osx-font-smoothing: grayscale;
+-
+-  @media (max-width: 1024px) {
+-    font-size: 16px;
+-  }
+-}
+-
+-@media (prefers-color-scheme: dark) {
+-  :root {
+-    --text: #9ca3af;
+-    --text-h: #f3f4f6;
+-    --bg: #16171d;
+-    --border: #2e303a;
+-    --code-bg: #1f2028;
+-    --accent: #c084fc;
+-    --accent-bg: rgba(192, 132, 252, 0.15);
+-    --accent-border: rgba(192, 132, 252, 0.5);
+-    --social-bg: rgba(47, 48, 58, 0.5);
+-    --shadow:
+-      rgba(0, 0, 0, 0.4) 0 10px 15px -3px, rgba(0, 0, 0, 0.25) 0 4px 6px -2px;
+-  }
+-
+-  #social .button-icon {
+-    filter: invert(1) brightness(2);
+-  }
+-}
+-
+-#root {
+-  width: 1126px;
+-  max-width: 100%;
+-  margin: 0 auto;
+-  text-align: center;
+-  border-inline: 1px solid var(--border);
+-  min-height: 100svh;
+-  display: flex;
+-  flex-direction: column;
+-  box-sizing: border-box;
+-}
+-
+-body {
+-  margin: 0;
+-}
+-
+-h1,
+-h2 {
+-  font-family: var(--heading);
+-  font-weight: 500;
+-  color: var(--text-h);
+-}
+-
+-h1 {
+-  font-size: 56px;
+-  letter-spacing: -1.68px;
+-  margin: 32px 0;
+-  @media (max-width: 1024px) {
+-    font-size: 36px;
+-    margin: 20px 0;
+-  }
+-}
+-h2 {
+-  font-size: 24px;
+-  line-height: 118%;
+-  letter-spacing: -0.24px;
+-  margin: 0 0 8px;
+-  @media (max-width: 1024px) {
+-    font-size: 20px;
+-  }
+-}
+-p {
+-  margin: 0;
+-}
+-
+-code,
+-.counter {
+-  font-family: var(--mono);
+-  display: inline-flex;
+-  border-radius: 4px;
+-  color: var(--text-h);
+-}
+-
+-code {
+-  font-size: 15px;
+-  line-height: 135%;
+-  padding: 4px 8px;
+-  background: var(--code-bg);
+-}
+diff --git a/frontend/src/layouts/AdminLayout.tsx b/frontend/src/layouts/AdminLayout.tsx
+new file mode 100644
+index 0000000..11a2e82
+--- /dev/null
++++ b/frontend/src/layouts/AdminLayout.tsx
+@@ -0,0 +1,197 @@
++import { useQueryClient } from "@tanstack/react-query";
++import {
++  ChevronLeft,
++  KeyRound,
++  LayoutDashboard,
++  LogOut,
++  Menu,
++  X,
++} from "lucide-react";
++import { useState } from "react";
++import { NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
++import { toast } from "sonner";
++import { Logo } from "@/components/shared/Logo";
++import { Button } from "@/components/ui/button";
++import { AUTH_QUERY_KEY, useAuth } from "@/features/auth/hooks/useAuth";
++import { authService } from "@/features/auth/services/authService";
++import { cn } from "@/lib/utils";
++
++const NAV_ITEMS = [
++  { to: "/admin/dashboard", label: "Dashboard", icon: LayoutDashboard },
++  { to: "/admin/change-password", label: "Change Password", icon: KeyRound },
++];
++
++const PAGE_TITLES: Record<string, string> = {
++  "/admin/dashboard": "Dashboard",
++  "/admin/change-password": "Change Password",
++};
++
++export function AdminLayout() {
++  const { data: admin } = useAuth();
++  const navigate = useNavigate();
++  const location = useLocation();
++  const queryClient = useQueryClient();
++  const [collapsed, setCollapsed] = useState(false);
++  const [mobileOpen, setMobileOpen] = useState(false);
++  const [loggingOut, setLoggingOut] = useState(false);
++
++  async function handleLogout() {
++    setLoggingOut(true);
++    try {
++      await authService.logout();
++    } catch {
++      // The session cookie may already be expired; local state is cleared either way.
++    } finally {
++      queryClient.setQueryData(AUTH_QUERY_KEY, null);
++      queryClient.removeQueries({ queryKey: AUTH_QUERY_KEY });
++      setLoggingOut(false);
++      navigate("/login", { replace: true });
++      toast.success("You have been signed out.");
++    }
++  }
++
++  const sidebar = (
++    <div className="flex h-full flex-col">
++      <div
++        className={cn(
++          "flex items-center border-b border-white/10 px-5 py-5",
++          collapsed && "justify-center px-2",
++        )}
++      >
++        <Logo variant="light" compact={collapsed} />
++      </div>
++
++      <nav aria-label="Admin" className="flex-1 space-y-1 px-3 py-4">
++        {!collapsed && (
++          <p className="px-2 pb-2 text-[11px] font-semibold uppercase tracking-wider text-mint/50">
++            Menu
++          </p>
++        )}
++        {NAV_ITEMS.map((item) => (
++          <NavLink
++            key={item.to}
++            to={item.to}
++            onClick={() => setMobileOpen(false)}
++            title={collapsed ? item.label : undefined}
++            className={({ isActive }) =>
++              cn(
++                "flex items-center gap-3 rounded-control px-3 py-2.5 text-sm font-medium text-mint/85 transition-colors hover:bg-white/10 hover:text-white",
++                isActive && "bg-primary/25 text-white shadow-sm",
++                collapsed && "justify-center px-2",
++              )
++            }
++          >
++            <item.icon className="h-5 w-5 shrink-0" aria-hidden="true" />
++            {!collapsed && <span>{item.label}</span>}
++          </NavLink>
++        ))}
++      </nav>
++
++      <div className="border-t border-white/10 px-3 py-4">
++        {admin && !collapsed && (
++          <div className="mb-3 px-2">
++            <p className="truncate text-sm font-semibold text-white">{admin.adminName}</p>
++            <p className="text-xs text-mint/70">Super Admin</p>
++          </div>
++        )}
++        <button
++          type="button"
++          onClick={handleLogout}
++          disabled={loggingOut}
++          title={collapsed ? "Sign out" : undefined}
++          className={cn(
++            "flex w-full items-center gap-3 rounded-control px-3 py-2.5 text-sm font-medium text-mint/85 transition-colors hover:bg-white/10 hover:text-white disabled:opacity-50",
++            collapsed && "justify-center px-2",
++          )}
++        >
++          <LogOut className="h-5 w-5 shrink-0" aria-hidden="true" />
++          {!collapsed && <span>{loggingOut ? "Signing out…" : "Sign out"}</span>}
++        </button>
++      </div>
++    </div>
++  );
++
++  return (
++    <div className="min-h-screen bg-pale">
++      <aside
++        className={cn(
++          "fixed inset-y-0 left-0 z-40 hidden bg-forest transition-[width] duration-200 lg:block",
++          collapsed ? "w-[76px]" : "w-64",
++        )}
++      >
++        {sidebar}
++        <button
++          type="button"
++          onClick={() => setCollapsed((value) => !value)}
++          aria-label={collapsed ? "Expand sidebar" : "Collapse sidebar"}
++          className="absolute -right-3 top-20 flex h-6 w-6 items-center justify-center rounded-full border border-line bg-surface text-forest shadow-card transition-transform hover:bg-mint"
++        >
++          <ChevronLeft
++            className={cn("h-4 w-4 transition-transform", collapsed && "rotate-180")}
++            aria-hidden="true"
++          />
++        </button>
++      </aside>
++
++      {mobileOpen && (
++        <div className="fixed inset-0 z-50 lg:hidden">
++          <button
++            type="button"
++            aria-label="Close navigation"
++            className="absolute inset-0 bg-forest-deep/50"
++            onClick={() => setMobileOpen(false)}
++          />
++          <aside className="absolute inset-y-0 left-0 w-64 bg-forest shadow-xl">
++            <button
++              type="button"
++              aria-label="Close menu"
++              onClick={() => setMobileOpen(false)}
++              className="absolute right-3 top-4 flex h-8 w-8 items-center justify-center rounded-md text-mint hover:bg-white/10"
++            >
++              <X className="h-5 w-5" aria-hidden="true" />
++            </button>
++            {sidebar}
++          </aside>
++        </div>
++      )}
++
++      <div className={cn("transition-[padding] duration-200", collapsed ? "lg:pl-[76px]" : "lg:pl-64")}>
++        <header className="sticky top-0 z-30 flex h-16 items-center gap-3 border-b border-line bg-surface/90 px-4 backdrop-blur sm:px-6 lg:px-8">
++          <Button
++            variant="ghost"
++            size="icon"
++            className="lg:hidden"
++            aria-label="Open menu"
++            onClick={() => setMobileOpen(true)}
++          >
++            <Menu aria-hidden="true" />
++          </Button>
++          <div className="min-w-0">
++            <p className="text-xs text-secondary">QSM Trading / Admin</p>
++            <h1 className="truncate text-base font-semibold text-forest">
++              {PAGE_TITLES[location.pathname] ?? "Admin"}
++            </h1>
++          </div>
++          {admin && (
++            <div className="ml-auto flex items-center gap-3">
++              <div className="hidden text-right sm:block">
++                <p className="text-sm font-medium text-ink">{admin.adminName}</p>
++                <p className="text-xs text-secondary">Super Admin</p>
++              </div>
++              <div
++                aria-hidden="true"
++                className="flex h-9 w-9 items-center justify-center rounded-full bg-mint text-sm font-bold text-forest"
++              >
++                {admin.adminName.charAt(0).toUpperCase()}
++              </div>
++            </div>
++          )}
++        </header>
++
++        <main className="mx-auto w-full max-w-[1400px] px-4 py-6 sm:px-6 lg:px-8 lg:py-8">
++          <Outlet />
++        </main>
++      </div>
++    </div>
++  );
++}
+diff --git a/frontend/src/lib/api.ts b/frontend/src/lib/api.ts
+new file mode 100644
+index 0000000..0320beb
+--- /dev/null
++++ b/frontend/src/lib/api.ts
+@@ -0,0 +1,102 @@
++import axios, { AxiosError, type InternalAxiosRequestConfig } from "axios";
++
++interface ApiErrorBody {
++  success: false;
++  message: string;
++  code: string;
++  details?: Array<{ field: string; message: string }>;
++}
++
++export class ApiError extends Error {
++  readonly status: number;
++  readonly code: string;
++  readonly details?: Array<{ field: string; message: string }>;
++
++  constructor(status: number, code: string, message: string, details?: ApiErrorBody["details"]) {
++    super(message);
++    this.name = "ApiError";
++    this.status = status;
++    this.code = code;
++    this.details = details;
++  }
++}
++
++export const api = axios.create({
++  baseURL: import.meta.env.VITE_API_BASE_URL ?? "http://localhost:5000/api/v1",
++  withCredentials: true,
++  headers: { "Content-Type": "application/json" },
++  timeout: 30_000,
++});
++
++let csrfToken: string | null = null;
++let csrfRequest: Promise<string> | null = null;
++
++async function fetchCsrfToken(): Promise<string> {
++  if (!csrfRequest) {
++    csrfRequest = api
++      .get<{ data: { csrfToken: string } }>("/auth/csrf")
++      .then((response) => {
++        csrfToken = response.data.data.csrfToken;
++        return csrfToken;
++      })
++      .finally(() => {
++        csrfRequest = null;
++      });
++  }
++  return csrfRequest;
++}
++
++const MUTATING_METHODS = new Set(["post", "put", "patch", "delete"]);
++
++api.interceptors.request.use(async (config: InternalAxiosRequestConfig) => {
++  const method = (config.method ?? "get").toLowerCase();
++  if (MUTATING_METHODS.has(method)) {
++    const token = csrfToken ?? (await fetchCsrfToken());
++    config.headers.set("x-csrf-token", token);
++  }
++  return config;
++});
++
++api.interceptors.response.use(
++  (response) => response,
++  async (error: AxiosError<ApiErrorBody>) => {
++    const original = error.config as
++      | (InternalAxiosRequestConfig & { _csrfRetried?: boolean })
++      | undefined;
++
++    // The CSRF token is bound to the session, so it rotates after login and
++    // logout. Refresh it once and replay the request.
++    if (
++      error.response?.status === 403 &&
++      error.response.data?.code === "CSRF_VALIDATION_FAILED" &&
++      original &&
++      !original._csrfRetried
++    ) {
++      original._csrfRetried = true;
++      csrfToken = null;
++      const token = await fetchCsrfToken();
++      original.headers.set("x-csrf-token", token);
++      return api.request(original);
++    }
++
++    if (error.response) {
++      const body = error.response.data;
++      throw new ApiError(
++        error.response.status,
++        body?.code ?? "REQUEST_FAILED",
++        body?.message ?? "Request failed. Please try again.",
++        body?.details,
++      );
++    }
++
++    throw new ApiError(
++      0,
++      "NETWORK_ERROR",
++      "Cannot reach the QSM Trading server. Check your connection and try again.",
++    );
++  },
++);
++
++export function resetCsrfToken(): void {
++  csrfToken = null;
++}
+diff --git a/frontend/src/lib/utils.ts b/frontend/src/lib/utils.ts
+new file mode 100644
+index 0000000..b500fb1
+--- /dev/null
++++ b/frontend/src/lib/utils.ts
+@@ -0,0 +1,6 @@
++import { clsx, type ClassValue } from "clsx";
++import { twMerge } from "tailwind-merge";
++
++export function cn(...inputs: ClassValue[]): string {
++  return twMerge(clsx(inputs));
++}
+diff --git a/frontend/src/main.tsx b/frontend/src/main.tsx
+index bef5202..405ce6b 100644
+--- a/frontend/src/main.tsx
++++ b/frontend/src/main.tsx
+@@ -1,10 +1,11 @@
+-import { StrictMode } from 'react'
+-import { createRoot } from 'react-dom/client'
+-import './index.css'
+-import App from './App.tsx'
++import "@fontsource-variable/inter";
++import { StrictMode } from "react";
++import { createRoot } from "react-dom/client";
++import App from "./App.tsx";
++import "./styles/index.css";
+ 
+-createRoot(document.getElementById('root')!).render(
++createRoot(document.getElementById("root")!).render(
+   <StrictMode>
+     <App />
+   </StrictMode>,
+-)
++);
+diff --git a/frontend/src/styles/index.css b/frontend/src/styles/index.css
+new file mode 100644
+index 0000000..107b335
+--- /dev/null
++++ b/frontend/src/styles/index.css
+@@ -0,0 +1,57 @@
++@import "tailwindcss";
++
++/*
++ * QSM Trading design system
++ * Light Green + Mint Green + Forest Green + White.
++ * All brand colors live here as tokens; components must use these utilities
++ * (bg-forest, bg-primary, bg-mint, bg-pale, text-ink, text-secondary,
++ * border-line, and the status colors) instead of hard-coded hex values.
++ */
++@theme {
++  --color-forest: #174b35;
++  --color-forest-deep: #0f3827;
++  --color-forest-soft: #1f5c42;
++  --color-primary: #48a878;
++  --color-primary-hover: #3b9267;
++  --color-primary-foreground: #ffffff;
++  --color-mint: #ddf3e5;
++  --color-pale: #f4f9f5;
++  --color-surface: #ffffff;
++  --color-ink: #202d25;
++  --color-secondary: #6b7c71;
++  --color-line: #e5ede7;
++  --color-success: #16a36a;
++  --color-warning: #f59e0b;
++  --color-danger: #dc4545;
++  --color-info: #3685c8;
++
++  --font-sans: "Inter Variable", Inter, ui-sans-system, system-ui, sans-serif;
++
++  --radius-card: 0.75rem;
++  --radius-control: 0.625rem;
++
++  --shadow-card: 0 1px 2px rgb(23 75 53 / 0.04), 0 4px 16px rgb(23 75 53 / 0.05);
++}
++
++@layer base {
++  * {
++    border-color: var(--color-line);
++  }
++
++  html {
++    font-family: var(--font-sans);
++  }
++
++  body {
++    margin: 0;
++    background-color: var(--color-pale);
++    color: var(--color-ink);
++    -webkit-font-smoothing: antialiased;
++    text-rendering: optimizeLegibility;
++  }
++
++  ::selection {
++    background-color: var(--color-mint);
++    color: var(--color-forest);
++  }
++}
+diff --git a/frontend/src/test/setup.ts b/frontend/src/test/setup.ts
+new file mode 100644
+index 0000000..f149f27
+--- /dev/null
++++ b/frontend/src/test/setup.ts
+@@ -0,0 +1 @@
++import "@testing-library/jest-dom/vitest";
+diff --git a/frontend/tsconfig.app.json b/frontend/tsconfig.app.json
+index 6830b6f..02cb66b 100644
+--- a/frontend/tsconfig.app.json
++++ b/frontend/tsconfig.app.json
+@@ -1,26 +1,36 @@
+ {
+   "compilerOptions": {
+-    "tsBuildInfoFile": "./node_modules/.tmp/tsconfig.app.tsbuildinfo",
+-    "target": "es2023",
+-    "lib": ["ES2023", "DOM"],
+-    "module": "esnext",
+-    "types": ["vite/client"],
+     "allowArbitraryExtensions": true,
+-    "skipLibCheck": true,
+-
+-    /* Bundler mode */
+-    "moduleResolution": "bundler",
+     "allowImportingTsExtensions": true,
+-    "verbatimModuleSyntax": true,
++    "erasableSyntaxOnly": true,
++    "jsx": "react-jsx",
++    "lib": [
++      "ES2023",
++      "DOM"
++    ],
++    "module": "esnext",
+     "moduleDetection": "force",
++    "moduleResolution": "bundler",
+     "noEmit": true,
+-    "jsx": "react-jsx",
+-
+-    /* Linting */
++    "noFallthroughCasesInSwitch": true,
+     "noUnusedLocals": true,
+     "noUnusedParameters": true,
+-    "erasableSyntaxOnly": true,
+-    "noFallthroughCasesInSwitch": true
++    "paths": {
++      "@/*": [
++        "./src/*"
++      ]
++    },
++    "skipLibCheck": true,
++    "target": "es2023",
++    "tsBuildInfoFile": "./node_modules/.tmp/tsconfig.app.tsbuildinfo",
++    "types": [
++      "vite/client",
++      "vitest/globals",
++      "@testing-library/jest-dom"
++    ],
++    "verbatimModuleSyntax": true
+   },
+-  "include": ["src"]
++  "include": [
++    "src"
++  ]
+ }
+diff --git a/frontend/tsconfig.node.json b/frontend/tsconfig.node.json
+index 8455dcb..daa9e45 100644
+--- a/frontend/tsconfig.node.json
++++ b/frontend/tsconfig.node.json
+@@ -1,23 +1 @@
+-{
+-  "compilerOptions": {
+-    "tsBuildInfoFile": "./node_modules/.tmp/tsconfig.node.tsbuildinfo",
+-    "target": "es2023",
+-    "lib": ["ES2023"],
+-    "types": ["node"],
+-    "skipLibCheck": true,
+-
+-    /* Bundler mode */
+-    "module": "nodenext",
+-    "allowImportingTsExtensions": true,
+-    "verbatimModuleSyntax": true,
+-    "moduleDetection": "force",
+-    "noEmit": true,
+-
+-    /* Linting */
+-    "noUnusedLocals": true,
+-    "noUnusedParameters": true,
+-    "erasableSyntaxOnly": true,
+-    "noFallthroughCasesInSwitch": true
+-  },
+-  "include": ["vite.config.ts"]
+-}
++{"compilerOptions":{"allowImportingTsExtensions":true,"erasableSyntaxOnly":true,"lib":["ES2023"],"module":"nodenext","moduleDetection":"force","noEmit":true,"noFallthroughCasesInSwitch":true,"noUnusedLocals":true,"noUnusedParameters":true,"skipLibCheck":true,"target":"es2023","tsBuildInfoFile":"./node_modules/.tmp/tsconfig.node.tsbuildinfo","types":["node"],"verbatimModuleSyntax":true},"include":["vite.config.ts","vitest.config.ts","playwright.config.ts","e2e/**/*.ts"]}
+\ No newline at end of file
+diff --git a/frontend/vite.config.ts b/frontend/vite.config.ts
+index 9982072..b7b2cb3 100644
+--- a/frontend/vite.config.ts
++++ b/frontend/vite.config.ts
+@@ -1,7 +1,17 @@
+-import react from '@vitejs/plugin-react'
+-import { defineConfig } from 'vite'
++import path from "node:path";
++import { fileURLToPath } from "node:url";
++import tailwindcss from "@tailwindcss/vite";
++import react from "@vitejs/plugin-react";
++import { defineConfig } from "vite";
++
++const rootDir = path.dirname(fileURLToPath(import.meta.url));
+ 
+ // https://vite.dev/config/
+ export default defineConfig({
+-  plugins: [react()],
+-})
++  plugins: [react(), tailwindcss()],
++  resolve: {
++    alias: {
++      "@": path.resolve(rootDir, "./src"),
++    },
++  },
++});
+diff --git a/frontend/vitest.config.ts b/frontend/vitest.config.ts
+new file mode 100644
+index 0000000..2c4d584
+--- /dev/null
++++ b/frontend/vitest.config.ts
+@@ -0,0 +1,21 @@
++import path from "node:path";
++import { fileURLToPath } from "node:url";
++import react from "@vitejs/plugin-react";
++import { defineConfig } from "vitest/config";
++
++const rootDir = path.dirname(fileURLToPath(import.meta.url));
++
++export default defineConfig({
++  plugins: [react()],
++  resolve: {
++    alias: {
++      "@": path.resolve(rootDir, "./src"),
++    },
++  },
++  test: {
++    environment: "jsdom",
++    globals: true,
++    setupFiles: ["./src/test/setup.ts"],
++    include: ["src/**/*.test.{ts,tsx}"],
++  },
++});
