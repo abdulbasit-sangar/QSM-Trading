@@ -11,6 +11,10 @@ import { errorHandler, notFoundHandler } from "./middlewares/errorHandler.js";
 import { apiRateLimiter } from "./middlewares/rateLimit.js";
 import { requestId } from "./middlewares/requestId.js";
 import { authRouter } from "./modules/auth/auth.routes.js";
+import {
+  auctionPurchasesRouter, auctionSalesRouter, localPurchasesRouter, localSalesRouter,
+  purchasePaymentsRouter, reportsRouter, salePaymentsRouter, vehiclesRouter,
+} from "./modules/trading/trading.routes.js";
 import { sendSuccess } from "./utils/response.js";
 
 export const app = express();
@@ -34,7 +38,7 @@ app.use(
   cors({
     credentials: true,
     methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    allowedHeaders: ["Content-Type", "X-CSRF-Token", "X-Request-Id"],
+    allowedHeaders: ["Content-Type", "X-CSRF-Token", "X-Request-Id", "Idempotency-Key"],
     origin(origin, callback) {
       // Non-browser clients send no Origin; browser origins must be allowlisted.
       if (!origin || env.corsOrigins.includes(origin)) {
@@ -60,6 +64,14 @@ app.get("/api/v1/health", (_req, res) => {
 });
 
 app.use("/api/v1/auth", authRouter);
+app.use("/api/v1/vehicles", vehiclesRouter);
+app.use("/api/v1/auction-purchases", auctionPurchasesRouter);
+app.use("/api/v1/local-purchases", localPurchasesRouter);
+app.use("/api/v1/auction-sales", auctionSalesRouter);
+app.use("/api/v1/local-sales", localSalesRouter);
+app.use("/api/v1/purchase-payments", purchasePaymentsRouter);
+app.use("/api/v1/sale-payments", salePaymentsRouter);
+app.use("/api/v1/reports", reportsRouter);
 
 app.use(notFoundHandler);
 app.use(errorHandler);

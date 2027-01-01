@@ -10,8 +10,43 @@ const AdminLayout = lazy(() =>
   import("@/layouts/AdminLayout").then((module) => ({ default: module.AdminLayout })),
 );
 const DashboardPage = lazy(() =>
-  import("@/features/dashboard/pages/DashboardPage").then((module) => ({
-    default: module.DashboardPage,
+  import("@/features/trading/pages/TradingDashboardPage").then((module) => ({
+    default: module.TradingDashboardPage,
+  })),
+);
+const AuctionPurchasesPage = lazy(() =>
+  import("@/features/trading/pages/PurchasesPage").then((module) => ({
+    default: () => module.PurchasesPage({ kind: "auction" }),
+  })),
+);
+const LocalPurchasesPage = lazy(() =>
+  import("@/features/trading/pages/PurchasesPage").then((module) => ({
+    default: () => module.PurchasesPage({ kind: "local" }),
+  })),
+);
+const InventoryPage = lazy(() =>
+  import("@/features/trading/pages/InventoryPage").then((module) => ({
+    default: module.InventoryPage,
+  })),
+);
+const AuctionSalesPage = lazy(() =>
+  import("@/features/trading/pages/SalesPage").then((module) => ({
+    default: () => module.SalesPage({ kind: "auction" }),
+  })),
+);
+const LocalSalesPage = lazy(() =>
+  import("@/features/trading/pages/SalesPage").then((module) => ({
+    default: () => module.SalesPage({ kind: "local" }),
+  })),
+);
+const ProfitLossPage = lazy(() =>
+  import("@/features/trading/pages/ProfitLossPage").then((module) => ({
+    default: module.ProfitLossPage,
+  })),
+);
+const ReportsPage = lazy(() =>
+  import("@/features/trading/pages/ReportsPage").then((module) => ({
+    default: module.ReportsPage,
   })),
 );
 const ChangePasswordPage = lazy(() =>
@@ -57,6 +92,35 @@ export const router = createBrowserRouter([
                 <DashboardPage />
               </Suspense>
             ),
+          },
+
+          {
+            path: "auction-purchases",
+            element: (<Suspense fallback={<PageFallback />}><AuctionPurchasesPage /></Suspense>),
+          },
+          {
+            path: "local-purchases",
+            element: (<Suspense fallback={<PageFallback />}><LocalPurchasesPage /></Suspense>),
+          },
+          {
+            path: "inventory",
+            element: (<Suspense fallback={<PageFallback />}><InventoryPage /></Suspense>),
+          },
+          {
+            path: "auction-sales",
+            element: (<Suspense fallback={<PageFallback />}><AuctionSalesPage /></Suspense>),
+          },
+          {
+            path: "local-sales",
+            element: (<Suspense fallback={<PageFallback />}><LocalSalesPage /></Suspense>),
+          },
+          {
+            path: "profit-loss",
+            element: (<Suspense fallback={<PageFallback />}><ProfitLossPage /></Suspense>),
+          },
+          {
+            path: "reports",
+            element: (<Suspense fallback={<PageFallback />}><ReportsPage /></Suspense>),
           },
           {
             path: "change-password",

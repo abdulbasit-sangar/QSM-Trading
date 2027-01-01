@@ -5,12 +5,20 @@ import { connectDatabase, disconnectDatabase } from "./database/connection.js";
 import { Admin } from "./models/Admin.js";
 import { AuditLog } from "./models/AuditLog.js";
 import { Session } from "./models/Session.js";
+import {
+  Counter, Purchase, PurchasePayment, Sale, SalePayment, Vehicle, VehicleHistory,
+} from "./models/trading.js";
 
 async function start(): Promise<void> {
   await connectDatabase();
   // Ensure indexes exist before accepting traffic (also runs in production,
   // where Mongoose autoIndex is disabled).
-  await Promise.all([Admin.createIndexes(), Session.createIndexes(), AuditLog.createIndexes()]);
+  await Promise.all([
+    Admin.createIndexes(), Session.createIndexes(), AuditLog.createIndexes(),
+    Vehicle.createIndexes(), Purchase.createIndexes(), Sale.createIndexes(),
+    PurchasePayment.createIndexes(), SalePayment.createIndexes(),
+    VehicleHistory.createIndexes(), Counter.createIndexes(),
+  ]);
 
   const server = app.listen(env.PORT, () => {
     logger.info({ port: env.PORT, environment: env.NODE_ENV }, "QSM Trading API started");

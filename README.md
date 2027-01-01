@@ -191,6 +191,33 @@ Base path: `/api/v1`. Responses use a consistent shape:
 | GET | `/auth/me` | Cookie | Current authenticated admin |
 | POST | `/auth/logout` | Cookie + CSRF | Revoke the current session |
 | POST | `/auth/change-password` | Cookie + CSRF | Change password; revokes all sessions |
+| GET/POST/PATCH | `/vehicles`, `/vehicles/:id`, `/vehicles/vin/:vin` | Cookie (+CSRF) | Vehicle registry; unique normalized VIN |
+| GET/POST/PATCH | `/auction-purchases`, `/local-purchases` (+`/:id`) | Cookie (+CSRF) | Purchases with itemized acquisition costs |
+| GET/POST | `/auction-sales`, `/local-sales` (+`/:id`, `/:id/cancel`) | Cookie (+CSRF) | Sales with net proceeds and realized profit/loss |
+| GET/POST | `/purchase-payments`, `/sale-payments` (+`/:id/reverse`) | Cookie (+CSRF) | Multiple payments, balances, reversals |
+| GET | `/reports/profit-loss`, `/reports/trading-summary`, `/reports/monthly-trading` | Cookie | Aggregation-based trading reports |
+
+## Auction Trading module
+
+Vehicles are bought from Japanese auctions or the local Japanese market and
+sold through either channel — purchase source and selling channel are
+independent fields, so all four combinations work. All money is integer JPY;
+the backend recalculates every figure (frontend numbers are previews only):
+
+- Total Acquisition Cost = purchase price + buyer fee + commission + related
+  charges + transportation + other direct expenses + purchase tax.
+- Net Sale Proceeds = gross selling price − selling expenses.
+- Realized Profit/Loss = net proceeds − total acquisition cost.
+- Margin = profit ÷ net proceeds × 100.
+
+VIN/chassis numbers are normalized and unique across the whole system
+(database unique index). One purchase and one active sale per vehicle;
+posted payments are never deleted — corrections use reversal records, and
+sale cancellation (after reversing received payments) returns the vehicle to
+stock. Sale/payment creation accepts an `Idempotency-Key` header (or
+`idempotencyKey` body field) so duplicate submissions cannot double-post.
+Multi-collection writes run in MongoDB transactions, so production must use
+MongoDB Atlas (replica set) — a standalone mongod cannot run them.
 
 Mutating requests must send the CSRF token in the `x-csrf-token` header. The
 frontend API client (`frontend/src/lib/api.ts`) handles this automatically,

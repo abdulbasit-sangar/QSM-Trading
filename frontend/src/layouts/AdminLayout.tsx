@@ -1,10 +1,17 @@
 import { useQueryClient } from "@tanstack/react-query";
 import {
+  BarChart3,
+  Boxes,
+  Calculator,
   ChevronLeft,
+  Gavel,
+  HandCoins,
   KeyRound,
   LayoutDashboard,
   LogOut,
   Menu,
+  ShoppingCart,
+  Store,
   X,
 } from "lucide-react";
 import { useState } from "react";
@@ -16,13 +23,48 @@ import { AUTH_QUERY_KEY, useAuth } from "@/features/auth/hooks/useAuth";
 import { authService } from "@/features/auth/services/authService";
 import { cn } from "@/lib/utils";
 
-const NAV_ITEMS = [
-  { to: "/admin/dashboard", label: "Dashboard", icon: LayoutDashboard },
-  { to: "/admin/change-password", label: "Change Password", icon: KeyRound },
+const NAV_SECTIONS = [
+  {
+    heading: "Menu",
+    items: [{ to: "/admin/dashboard", label: "Dashboard", icon: LayoutDashboard }],
+  },
+  {
+    heading: "Vehicle Purchases",
+    items: [
+      { to: "/admin/auction-purchases", label: "Auction Purchases", icon: Gavel },
+      { to: "/admin/local-purchases", label: "Local Purchases", icon: ShoppingCart },
+    ],
+  },
+  {
+    heading: "Inventory",
+    items: [{ to: "/admin/inventory", label: "Vehicle Inventory", icon: Boxes }],
+  },
+  {
+    heading: "Vehicle Sales",
+    items: [
+      { to: "/admin/auction-sales", label: "Auction Sales", icon: HandCoins },
+      { to: "/admin/local-sales", label: "Local Sales", icon: Store },
+    ],
+  },
+  {
+    heading: "Finance",
+    items: [
+      { to: "/admin/profit-loss", label: "Profit & Loss", icon: Calculator },
+      { to: "/admin/reports", label: "Auction Reports", icon: BarChart3 },
+      { to: "/admin/change-password", label: "Change Password", icon: KeyRound },
+    ],
+  },
 ];
 
 const PAGE_TITLES: Record<string, string> = {
   "/admin/dashboard": "Dashboard",
+  "/admin/auction-purchases": "Auction Purchases",
+  "/admin/local-purchases": "Local Purchases",
+  "/admin/inventory": "Vehicle Inventory",
+  "/admin/auction-sales": "Auction Sales",
+  "/admin/local-sales": "Local Sales",
+  "/admin/profit-loss": "Profit & Loss",
+  "/admin/reports": "Auction Reports",
   "/admin/change-password": "Change Password",
 };
 
@@ -61,29 +103,33 @@ export function AdminLayout() {
         <Logo variant="light" compact={collapsed} />
       </div>
 
-      <nav aria-label="Admin" className="flex-1 space-y-1 px-3 py-4">
-        {!collapsed && (
-          <p className="px-2 pb-2 text-[11px] font-semibold uppercase tracking-wider text-mint/50">
-            Menu
-          </p>
-        )}
-        {NAV_ITEMS.map((item) => (
-          <NavLink
-            key={item.to}
-            to={item.to}
-            onClick={() => setMobileOpen(false)}
-            title={collapsed ? item.label : undefined}
-            className={({ isActive }) =>
-              cn(
-                "flex items-center gap-3 rounded-control px-3 py-2.5 text-sm font-medium text-mint/85 transition-colors hover:bg-white/10 hover:text-white",
-                isActive && "bg-primary/25 text-white shadow-sm",
-                collapsed && "justify-center px-2",
-              )
-            }
-          >
-            <item.icon className="h-5 w-5 shrink-0" aria-hidden="true" />
-            {!collapsed && <span>{item.label}</span>}
-          </NavLink>
+      <nav aria-label="Admin" className="flex-1 space-y-4 overflow-y-auto px-3 py-4">
+        {NAV_SECTIONS.map((section) => (
+          <div key={section.heading} className="space-y-1">
+            {!collapsed && (
+              <p className="px-2 pb-1 text-[11px] font-semibold uppercase tracking-wider text-mint/50">
+                {section.heading}
+              </p>
+            )}
+            {section.items.map((item) => (
+              <NavLink
+                key={item.to}
+                to={item.to}
+                onClick={() => setMobileOpen(false)}
+                title={collapsed ? item.label : undefined}
+                className={({ isActive }) =>
+                  cn(
+                    "flex items-center gap-3 rounded-control px-3 py-2.5 text-sm font-medium text-mint/85 transition-colors hover:bg-white/10 hover:text-white",
+                    isActive && "bg-primary/25 text-white shadow-sm",
+                    collapsed && "justify-center px-2",
+                  )
+                }
+              >
+                <item.icon className="h-5 w-5 shrink-0" aria-hidden="true" />
+                {!collapsed && <span>{item.label}</span>}
+              </NavLink>
+            ))}
+          </div>
         ))}
       </nav>
 
